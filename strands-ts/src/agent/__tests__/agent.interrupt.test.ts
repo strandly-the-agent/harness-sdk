@@ -11,7 +11,6 @@ import {
   BeforeToolCallEvent,
   BeforeToolsEvent,
   InterruptEvent,
-  MessageAddedEvent,
   ModelStreamUpdateEvent,
 } from '../../hooks/events.js'
 import { FunctionTool } from '../../tools/function-tool.js'
@@ -240,24 +239,24 @@ describe('Agent interrupt system', () => {
   })
 
   describe('interrupt from BeforeModelCallEvent hook', () => {
-    it('clears an answered approval when invalid resume limits reject the invocation', async () => {
-      const agent = new Agent({ model: new MockMessageModel(), printer: false })
+    it('keeps the pending approval when invalid resume limits reject the invocation', async () => {
+      const agent = new Agent({
+        model: new MockMessageModel().addTurn({ type: 'textBlock', text: 'Approved' }),
+        printer: false,
+      })
       agent.addHook(BeforeModelCallEvent, (event) => {
         event.interrupt({ name: 'approve' })
       })
       const interrupted = await agent.invoke('First request')
       expect(interrupted.stopReason).toBe('interrupt')
+      const resume = [new InterruptResponseContent({ interruptId: interrupted.interrupts![0]!.id, response: 'yes' })]
 
-      await expect(
-        agent.invoke([new InterruptResponseContent({ interruptId: interrupted.interrupts![0]!.id, response: 'yes' })], {
-          limits: { turns: 0 },
-        })
-      ).rejects.toThrow(new TypeError('limits.turns must be a positive finite number, got 0'))
+      await expect(agent.invoke(resume, { limits: { turns: 0 } })).rejects.toThrow(
+        new TypeError('limits.turns must be a positive finite number, got 0')
+      )
 
-      expect(await agent.invoke('Fresh request')).toMatchObject({
-        stopReason: 'interrupt',
-        interrupts: [{ id: 'hook:beforeModelCall:approve', name: 'approve', response: undefined }],
-      })
+      // Limits are validated before the response is applied, so the same resume still works.
+      expect(await agent.invoke(resume)).toMatchObject({ stopReason: 'endTurn' })
     })
 
     it.each(['success', 'model error', 'consumer break', 'hook error'])(
