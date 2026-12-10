@@ -245,7 +245,7 @@
         "promptCaching": "cachePoints",
         "forcedToolChoice": false,
         "serverSideSummary": true,
-        "temporaryMessages": true,
+        "temporaryMessages": false,
         "defaultEffort": "high",
         "deferredToolLoading": "native",
         "acceptedMimeTypes": [
@@ -1945,6 +1945,37 @@
       }
     },
     "gemini-4-hydrogen": {
+      "limits": {
+        "contextWindow": 1048576
+      },
+      "capabilities": {
+        "acceptedMimeTypes": [
+          "image/png",
+          "image/jpeg",
+          "image/webp",
+          "application/pdf",
+          "application/msword",
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "application/vnd.ms-excel",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "text/html",
+          "text/plain",
+          "text/markdown",
+          "video/x-flv",
+          "video/quicktime",
+          "video/mpeg",
+          "video/mp4",
+          "video/3gpp",
+          "video/webm",
+          "video/x-ms-wmv",
+          "audio/*",
+          "text/csv",
+          "application/json",
+          "application/xml"
+        ]
+      }
+    },
+    "gemini-4-carbon": {
       "limits": {
         "contextWindow": 1048576
       },
