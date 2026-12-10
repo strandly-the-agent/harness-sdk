@@ -428,7 +428,7 @@ class SnapshotSessionManager(SessionManager[LocalAgent]):
             self._raw_storage = raw
             self._storage = _resolve_storage(raw)
         if agent.context_manager is not None:
-            self._agent_archive = agent.context_manager.archive_for(agent)
+            self._agent_archive = agent.context_manager._archive_for(agent)
         run_async(lambda: self._initialize_async(agent))
 
     def sync_agent(self, agent: LocalAgent, **kwargs: Any) -> None:
@@ -711,11 +711,11 @@ class SnapshotSessionManager(SessionManager[LocalAgent]):
         context_manager = agent.context_manager
         if context_manager is None:
             return
-        archive = context_manager.archive_for(agent)
+        archive = context_manager._archive_for(agent)
         if archive is None:
             return
 
-        if context_manager.archive_is_durable_for(agent):
+        if context_manager._archive_is_durable_for(agent):
             snapshot.data["archive"] = {
                 "location": "external",
                 "storage_type": archive.storage_type_name,
@@ -745,7 +745,7 @@ class SnapshotSessionManager(SessionManager[LocalAgent]):
         context_manager = agent.context_manager
         if context_manager is None:
             return
-        archive = context_manager.archive_for(agent)
+        archive = context_manager._archive_for(agent)
         if archive is None:
             return
 

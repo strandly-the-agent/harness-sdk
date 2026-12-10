@@ -142,38 +142,37 @@ class ContextManager(Plugin):
         self._backfill_done: bool = False
 
         super().__init__()
+        self._discovered_tools = list(self._tools)
 
-    def archive_for(self, agent: LocalAgent) -> Archive | None:
-        """Return the L1 archive bound to ``agent``, or None if archive is disabled or ``agent`` is uninitialized."""
+    def _archive_for(self, agent: LocalAgent) -> Archive | None:
+        """Return the archive bound to ``agent``, or None if archive is disabled or ``agent`` is uninitialized."""
         state = self._agent_state.get(agent)
-        if state is not None:
-            return state.archive
-        return None if self._agent_state else self._archive
+        return state.archive if state is not None else None
 
-    def archive_is_durable_for(self, agent: LocalAgent) -> bool:
+    def _archive_is_durable_for(self, agent: LocalAgent) -> bool:
         """Return whether ``agent``'s archive is backed by durable storage."""
         state = self._agent_state.get(agent)
-        if state is not None:
-            return state.archive_is_durable
-        return False if self._agent_state else self._archive_is_durable
+        return state.archive_is_durable if state is not None else False
 
-    def tools_for(self, agent: LocalAgent) -> list[Any]:
-        """Return the tools registered by this context manager for ``agent``."""
+    def _tools_for(self, agent: LocalAgent) -> list[Any]:
+        """Return the tools this context manager registered on ``agent``."""
         state = self._agent_state.get(agent)
-        if state is not None:
-            return list(state.tools)
-        return [] if self._agent_state else list(self._tools)
+        return list(state.tools) if state is not None else []
 
     @property
     def archive(self) -> Archive | None:
-        """The L1 archive instance, if archive is enabled and the agent has been initialized."""
+        """The L1 archive instance, if archive is enabled and the agent has been initialized.
+
+        When the manager is shared across agents, this is the most recently initialized agent's archive.
+        """
         return self._archive
 
     @property
     def archive_is_durable(self) -> bool:
         """Whether the archive is backed by durable storage that survives process restarts.
 
-        When True, archive data does not need to be embedded in session snapshots.
+        When True, archive data does not need to be embedded in session snapshots. When the manager is
+        shared across agents, this describes the most recently initialized agent's archive.
         """
         return self._archive_is_durable
 
@@ -336,9 +335,10 @@ class ContextManager(Plugin):
                 custom_archive_namespace=self._archive_explicit_storage is not None,
             )
 
-        tools: list[Any] = (
-            [_create_retrieval_tool(archive)] if archive is not None and self._enable_retrieval_tool else []
-        )
+        tools: list[Any] = [
+            *self._discovered_tools,
+            *([_create_retrieval_tool(archive)] if archive is not None and self._enable_retrieval_tool else []),
+        ]
         self._agent_state[agent] = _AgentState(
             archive=archive,
             archive_is_durable=archive_is_durable,
@@ -448,7 +448,7 @@ class ContextManager(Plugin):
             agent=agent,
             utilization=agent.model.estimate_utilization(input_tokens),
             overflow=overflow,
-            archive=self.archive_for(agent),
+            archive=self._archive_for(agent),
             invocation_context=_create_auxiliary_invocation_context(invocation_context),
         )
 

@@ -6,6 +6,7 @@ import pytest
 from mcp.types import Tool as MCPTool
 
 from strands import Agent
+from strands.context_manager import ContextManager
 from strands.hooks import BeforeToolCallEvent
 from strands.interventions.actions import Deny
 from strands.interventions.handler import InterventionHandler
@@ -203,6 +204,18 @@ def test_default_builder_skips_parent_context_manager_tools():
     assert "retrieve_context" in parent.tool_registry.registry
 
     # A stateful child has no context manager, so it must not inherit the parent's retrieve_context.
+    child = _default_builder(parent)(AgentSpec(model=StatefulModel([])))
+    assert "retrieve_context" not in child.tool_registry.registry
+
+
+def test_default_builder_skips_parent_context_manager_tools_when_manager_is_shared():
+    class StatefulModel(MockedModelProvider):
+        stateful = True
+
+    shared = ContextManager()
+    parent = Agent(model=MockedModelProvider([]), context_manager=shared)
+    Agent(model=MockedModelProvider([]), context_manager=shared)
+
     child = _default_builder(parent)(AgentSpec(model=StatefulModel([])))
     assert "retrieve_context" not in child.tool_registry.registry
 

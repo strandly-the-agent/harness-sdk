@@ -119,6 +119,24 @@ def test_guardrail_redacts_archived_tool_results(tmp_path):
     assert json.loads(next(tmp_path.rglob("tu-1_0")).read_bytes()) == {"text": "REDACTED"}
 
 
+def test_guardrail_redacts_the_archive_of_the_agent_it_fired_on(tmp_path):
+    """With a shared manager, redaction must reach agent A's archive even after agent B was initialized."""
+    manager = ContextManager(archive={"storage": LocalFileStorage(str(tmp_path))})
+    agent_a = Agent(
+        model=MockedModelProvider([{"redactedUserContent": "REDACTED", "redactedAssistantContent": "Blocked."}]),
+        context_manager=manager,
+        agent_id="a",
+    )
+    Agent(model=MockedModelProvider([]), context_manager=manager, agent_id="b")
+
+    prompt = "sensitive test prompt"
+    agent_a(prompt)
+
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            assert prompt.encode() not in path.read_bytes(), path
+
+
 class TestContextManagerToolRegistration:
     def test_provides_retrieve_context_once_the_agent_is_initialized(self, storage):
         manager = ContextManager()

@@ -978,9 +978,9 @@ class TestSharedContextManagerMultiAgent:
         tool_a = agent_a.tool_registry.registry[RETRIEVAL_TOOL_NAME]
         tool_b = agent_b.tool_registry.registry[RETRIEVAL_TOOL_NAME]
         assert tool_a is not tool_b
-        assert cm.tools_for(agent_a) == [tool_a]
-        assert cm.tools_for(agent_b) == [tool_b]
-        assert cm.archive_for(agent_a) is not cm.archive_for(agent_b)
+        assert cm._tools_for(agent_a) == [tool_a]
+        assert cm._tools_for(agent_b) == [tool_b]
+        assert cm._archive_for(agent_a) is not cm._archive_for(agent_b)
 
         # Trigger first-call backfill on agent A after agent B was initialized, then on agent B.
         await agent_a.hooks.invoke_callbacks_async(BeforeModelCallEvent(agent=agent_a, projected_input_tokens=100))
@@ -1126,5 +1126,20 @@ class TestSharedContextManagerMultiAgent:
             context_manager=cm,
         )
 
-        assert cm.archive_is_durable_for(agent_a) is False
-        assert cm.archive_is_durable_for(agent_b) is True
+        assert cm._archive_is_durable_for(agent_a) is False
+        assert cm._archive_is_durable_for(agent_b) is True
+
+    def test_subclass_tools_survive_per_agent_retrieval_tool(self):
+        from strands import Agent, tool
+
+        class _WithTool(ContextManager):
+            @tool
+            def note(self, text: str) -> str:
+                """Echo a note."""
+                return text
+
+        cm = _WithTool()
+        agent = Agent(model=unittest.mock.MagicMock(stateful=False, context_window_limit=10_000), context_manager=cm)
+
+        assert {"note", "retrieve_context"} <= set(agent.tool_registry.registry)
+        assert [t.tool_name for t in cm._tools_for(agent)] == ["note", "retrieve_context"]

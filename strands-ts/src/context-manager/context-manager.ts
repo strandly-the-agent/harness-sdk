@@ -67,11 +67,17 @@ const PRESET_STRATEGIES: Record<ContextManagerPreset, () => ContextStrategy[]> =
  * - `"agentic"`: (Experimental) Model-driven context management via injected tools.
  *   This mode may change in future versions.
  * - {@link ContextManagerConfig}: Custom strategy pipeline and archive configuration.
- * - {@link ContextManager}: A pre-built instance, used as-is. An instance binds to one agent;
- *   construct one per `Agent`.
+ * - {@link ContextManager}: A pre-built instance, used as-is. One instance can serve several agents;
+ *   each agent keeps its own archive and retrieval tool.
  * - `false`: Explicitly disable all context management (no compression, no offloading).
  */
 export type ContextManagerStrategy = ContextManagerPreset | ContextManagerConfig | ContextManager | false
+
+interface AgentContextState {
+  archive: Archive | undefined
+  archiveIsDurable: boolean
+  tools: Tool[]
+}
 
 /**
  * Manages context reduction for an agent's conversation.
@@ -85,12 +91,6 @@ export type ContextManagerStrategy = ContextManagerPreset | ContextManagerConfig
  * `ContextManager` instance; the Agent registers the manager. When present, it owns overflow
  * recovery and proactive compression — no separate ConversationManager is needed.
  */
-interface AgentContextState {
-  archive: Archive | undefined
-  archiveIsDurable: boolean
-  tools: Tool[]
-}
-
 export class ContextManager implements Plugin {
   readonly name = 'strands:context-manager'
 
@@ -256,6 +256,7 @@ export class ContextManager implements Plugin {
 
   /**
    * The L1 archive instance, if archive is enabled and the agent has been initialized.
+   * When the manager is shared across agents, this is the most recently initialized agent's archive.
    *
    * @returns The archive, or undefined if archive is disabled or initAgent has not run
    */
@@ -266,6 +267,7 @@ export class ContextManager implements Plugin {
   /**
    * Whether the archive is backed by durable storage that survives process restarts.
    * When true, archive data does not need to be embedded in session snapshots.
+   * When the manager is shared across agents, this describes the most recently initialized agent's archive.
    *
    * @returns true if the archive storage is not ephemeral
    */

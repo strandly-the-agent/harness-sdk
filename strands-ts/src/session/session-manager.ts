@@ -353,17 +353,11 @@ export class SessionManager implements Plugin, MultiAgentPlugin {
   // ---------------------------------------------------------------------------
 
   private _archiveFor(agent: LocalAgent): Archive | undefined {
-    const contextManager = agent.contextManager
-    if (!contextManager) return undefined
-    return typeof contextManager.archiveFor === 'function' ? contextManager.archiveFor(agent) : contextManager.archive
+    return agent.contextManager?.archiveFor(agent)
   }
 
   private _archiveIsDurableFor(agent: LocalAgent): boolean {
-    const contextManager = agent.contextManager
-    if (!contextManager) return false
-    return typeof contextManager.archiveIsDurableFor === 'function'
-      ? contextManager.archiveIsDurableFor(agent)
-      : contextManager.archiveIsDurable
+    return agent.contextManager?.archiveIsDurableFor(agent) ?? false
   }
 
   private async _includeArchiveData(agent: LocalAgent, snapshot: Snapshot): Promise<void> {

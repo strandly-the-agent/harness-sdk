@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { Agent } from '../../agent/agent.js'
 import { SessionManager } from '../../session/session-manager.js'
+import { ContextManager } from '../context-manager.js'
+import { InMemoryStorage } from '../../storage/in-memory-storage.js'
 import { LocalFileStorage } from '../../storage/local-file-storage.js'
 import { tool } from '../../tools/tool-factory.js'
 import { TestModelProvider } from '../../__fixtures__/model-test-helpers.js'
@@ -114,5 +116,65 @@ describe('guardrail redaction of archived content', () => {
 
     const entry = (await filesUnder(root)).find((path) => path.endsWith('tu-1_0'))!
     expect(await readJson(entry)).toStrictEqual({ text: 'REDACTED' })
+  })
+
+  it('redacts the archive of the agent it fired on when the manager is shared', async () => {
+    const shared = new ContextManager({ archive: { storage: new LocalFileStorage(root) } })
+    const agentA = new Agent({
+      model: new TestModelProvider(redactionTurn),
+      contextManager: shared,
+      id: 'a',
+      printer: false,
+    })
+    await agentA.initialize()
+    await new Agent({
+      model: new TestModelProvider(redactionTurn),
+      contextManager: shared,
+      id: 'b',
+      printer: false,
+    }).initialize()
+
+    const prompt = 'sensitive test prompt'
+    await agentA.invoke(prompt)
+
+    for (const path of await filesUnder(root)) {
+      expect(await readFile(path, 'utf8'), path).not.toContain(prompt)
+    }
+  })
+
+  it("snapshots and restores each agent's own archive when the manager is shared", async () => {
+    const storage = new InMemoryStorage()
+    const shared = new ContextManager({ archive: { storage: new InMemoryStorage() } })
+    const managerA = new SessionManager({ sessionId: 's1', storage })
+    const agentA = new Agent({
+      model: new TestModelProvider(redactionTurn),
+      sessionManager: managerA,
+      contextManager: shared,
+      id: 'a',
+      printer: false,
+    })
+    await agentA.initialize()
+    const agentB = new Agent({
+      model: new TestModelProvider(redactionTurn),
+      sessionManager: new SessionManager({ sessionId: 's2', storage }),
+      contextManager: shared,
+      id: 'b',
+      printer: false,
+    })
+    await agentB.initialize()
+    await shared.archiveFor(agentA)!.loadSnapshot({ 'ref-a': { text: 'from a' } })
+    await shared.archiveFor(agentB)!.loadSnapshot({ 'ref-b': { text: 'from b' } })
+    await managerA.saveSnapshot({ target: agentA, isLatest: true })
+
+    const restored = new Agent({
+      model: new TestModelProvider(redactionTurn),
+      sessionManager: new SessionManager({ sessionId: 's1', storage }),
+      contextManager: shared,
+      id: 'a',
+      printer: false,
+    })
+    await restored.initialize()
+    expect(await shared.archiveFor(restored)!.takeSnapshot()).toStrictEqual({ 'ref-a': { text: 'from a' } })
+    expect(await shared.archiveFor(agentB)!.takeSnapshot()).toStrictEqual({ 'ref-b': { text: 'from b' } })
   })
 })

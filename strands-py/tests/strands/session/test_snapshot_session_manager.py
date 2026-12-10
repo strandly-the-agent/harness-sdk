@@ -1423,6 +1423,34 @@ class TestSnapshotArchiveIntegration:
         assert result == {"text": "archived content"}
 
     @pytest.mark.asyncio
+    async def test_shared_context_manager_snapshots_and_restores_each_agents_own_archive(self, storage):
+        """A manager shared across sessions saves and restores agent A's archive after agent B was initialized."""
+        shared = ContextManager(archive={"storage": InMemoryStorage()})
+        manager_a = SnapshotSessionManager("s1", storage=storage)
+        agent_a = Agent(model=_model("hi"), session_manager=manager_a, context_manager=shared, agent_id="a")
+        agent_b = Agent(
+            model=_model("hi"),
+            session_manager=SnapshotSessionManager("s2", storage=storage),
+            context_manager=shared,
+            agent_id="b",
+        )
+        await shared._archive_for(agent_a).load_snapshot({"ref-a": {"text": "from a"}})
+        await shared._archive_for(agent_b).load_snapshot({"ref-b": {"text": "from b"}})
+        manager_a.sync_agent(agent_a)
+
+        data = json.loads(await storage.read(_on_disk_key("s1", "a")))["data"]
+        assert data["archive"]["entries"] == {"ref-a": {"text": "from a"}}
+
+        restored = Agent(
+            model=_model("x"),
+            session_manager=SnapshotSessionManager("s1", storage=storage),
+            context_manager=shared,
+            agent_id="a",
+        )
+        assert await shared._archive_for(restored).take_snapshot() == {"ref-a": {"text": "from a"}}
+        assert await shared._archive_for(agent_b).take_snapshot() == {"ref-b": {"text": "from b"}}
+
+    @pytest.mark.asyncio
     async def test_save_writes_external_ref_for_durable_storage(self, temp_dir):
         """Agent with durable archive storage → snapshot carries an external reference, not inline data."""
         archive_storage = LocalFileStorage(f"{temp_dir}/archive")

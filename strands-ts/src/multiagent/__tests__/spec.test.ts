@@ -15,6 +15,7 @@ import {
 } from '../spec.js'
 import type { ResolveSpecAxes } from '../spec.js'
 import { Agent } from '../../agent/agent.js'
+import { ContextManager } from '../../context-manager/context-manager.js'
 import { MockMessageModel } from '../../__fixtures__/mock-message-model.js'
 import { createMockTool } from '../../__fixtures__/tool-helpers.js'
 import { logger } from '../../logging/logger.js'
@@ -278,6 +279,20 @@ describe('_defaultBuilder', () => {
     const parentRetrieve = parent.toolRegistry.list().find((tool) => tool.name === 'retrieve_context')
     expect(parentRetrieve).toBeDefined()
     expect(child.toolRegistry.list().map((tool) => tool.name)).toEqual(['read', 'retrieve_context'])
+    expect(child.toolRegistry.list()).not.toContain(parentRetrieve)
+  })
+
+  it("does not inherit the parent's context manager tools when the manager is shared", async () => {
+    const shared = new ContextManager()
+    const parent = new Agent({ model, printer: false, contextManager: shared })
+    await parent.initialize()
+    await new Agent({ model, printer: false, contextManager: shared }).initialize()
+
+    const child = _defaultBuilder(parent)(new AgentSpec({}))
+    await child.initialize()
+
+    const parentRetrieve = parent.toolRegistry.list().find((tool) => tool.name === 'retrieve_context')
+    expect(parentRetrieve).toBeDefined()
     expect(child.toolRegistry.list()).not.toContain(parentRetrieve)
   })
 

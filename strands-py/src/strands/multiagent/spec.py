@@ -348,7 +348,7 @@ def _default_builder(parent: Agent) -> AgentBuilder:
         parent_tools: dict[str, Any] = {}
         # The child's own context manager registers its tools; skip the parent's.
         managed_tools = (
-            {id(t) for t in parent.context_manager.tools_for(parent)} if parent and parent.context_manager else set()
+            {id(t) for t in parent.context_manager._tools_for(parent)} if parent and parent.context_manager else set()
         )
         for tool in parent.tool_registry.registry.values() if parent else []:
             if id(tool) not in managed_tools:
