@@ -141,7 +141,9 @@ describe('guardrail redaction of archived content', () => {
       expect(await readFile(path, 'utf8'), path).not.toContain(prompt)
     }
   })
+})
 
+describe('shared ContextManager', () => {
   it("snapshots and restores each agent's own archive when the manager is shared", async () => {
     const storage = new InMemoryStorage()
     const shared = new ContextManager({ archive: { storage: new InMemoryStorage() } })
