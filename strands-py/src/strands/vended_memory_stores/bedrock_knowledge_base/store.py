@@ -1,21 +1,26 @@
 """A :class:`~strands.memory.types.MemoryStore` backed by Amazon Bedrock Knowledge Bases.
 
 Supports semantic search via ``Retrieve`` and document ingestion via
-``IngestKnowledgeBaseDocuments`` for ``CUSTOM`` and ``S3`` data sources.
+``IngestKnowledgeBaseDocuments`` for ``CUSTOM`` and ``S3`` data sources. Works with both managed and
+self-managed (vector) knowledge bases; the type is detected automatically via ``GetKnowledgeBase``
+during :meth:`~BedrockKnowledgeBaseStore.initialize` and the query is shaped to match.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 import boto3
+from botocore.exceptions import ClientError
 from typing_extensions import Unpack
 
 from ...memory.types import MemoryEntry, MemoryStore, Metadata, SearchOptions
 from .types import (
+    BedrockKnowledgeBaseAccessControlEntry,
     BedrockKnowledgeBaseAddResult,
     BedrockKnowledgeBaseS3Config,
     BedrockKnowledgeBaseStoreConfig,
@@ -25,7 +30,7 @@ if TYPE_CHECKING:
     from mypy_boto3_bedrock_agent import AgentsforBedrockClient
     from mypy_boto3_bedrock_agent.type_defs import KnowledgeBaseDocumentTypeDef
     from mypy_boto3_bedrock_agent_runtime import AgentsforBedrockRuntimeClient
-    from mypy_boto3_bedrock_agent_runtime.type_defs import KnowledgeBaseVectorSearchConfigurationTypeDef
+    from mypy_boto3_bedrock_agent_runtime.type_defs import KnowledgeBaseRetrievalConfigurationTypeDef
     from mypy_boto3_s3 import S3Client
 
 logger = logging.getLogger(__name__)
@@ -62,11 +67,32 @@ def _to_attribute_value(value: Any) -> _AttributeValue | None:
     return None
 
 
+def _passes_score_bound(score: float | None, min_score: float | None, max_score: float | None) -> bool:
+    """Whether a retrieval score sits inside the configured ``min_score`` / ``max_score`` bound.
+
+    Unset bounds keep everything. A result the knowledge base did not score is also kept: there is
+    nothing to compare it against, and a bound should not silently discard entries whose relevance is
+    unknown.
+    """
+    if score is None:
+        return True
+    if min_score is not None:
+        return score >= min_score
+    if max_score is not None:
+        return score <= max_score
+    return True
+
+
 class BedrockKnowledgeBaseStore(MemoryStore):
     """A :class:`~strands.memory.types.MemoryStore` backed by Amazon Bedrock Knowledge Bases.
 
     Supports semantic search via ``Retrieve`` and document ingestion via
-    ``IngestKnowledgeBaseDocuments`` for ``CUSTOM`` and ``S3`` data sources.
+    ``IngestKnowledgeBaseDocuments`` for ``CUSTOM`` and ``S3`` data sources. Works with all knowledge
+    base types (MANAGED, VECTOR, KENDRA, SQL); the type is detected via ``GetKnowledgeBase`` during
+    :meth:`initialize` and determines whether ``Retrieve`` uses ``managedSearchConfiguration`` or
+    ``vectorSearchConfiguration``. Detection requires the ``bedrock:GetKnowledgeBase`` permission; a
+    failure raises at agent construction (via ``MemoryManager``) or on first ``search()`` standalone.
+    To skip detection, provide ``knowledge_base_type`` in the config.
 
     Example:
         ```python
@@ -95,8 +121,8 @@ class BedrockKnowledgeBaseStore(MemoryStore):
             **store_config: See :class:`BedrockKnowledgeBaseStoreConfig`.
 
         Raises:
-            ValueError: If ``max_search_results`` is less than 1, or (when ``writable``) if the write
-                configuration is invalid.
+            ValueError: If ``max_search_results`` is less than 1, if both ``min_score`` and
+                ``max_score`` are set, or (when ``writable``) if the write configuration is invalid.
         """
         kb_config = store_config["config"]
         self.name = store_config["name"]
@@ -105,6 +131,15 @@ class BedrockKnowledgeBaseStore(MemoryStore):
         if max_search_results is not None and max_search_results < 1:
             raise ValueError("BedrockKnowledgeBaseStore: max_search_results must be at least 1.")
         self.max_search_results = max_search_results
+        min_score = store_config.get("min_score")
+        max_score = store_config.get("max_score")
+        if min_score is not None and max_score is not None:
+            raise ValueError(
+                f"BedrockKnowledgeBaseStore: min_score and max_score are mutually exclusive, but both are set "
+                f"(min_score={min_score}, max_score={max_score})."
+            )
+        self.min_score = min_score
+        self.max_score = max_score
         self.writable = store_config.get("writable", False)
         self.extraction = store_config.get("extraction")
 
@@ -117,11 +152,19 @@ class BedrockKnowledgeBaseStore(MemoryStore):
         self._data_source_type = kb_config.get("data_source_type")
         self._data_source_id = kb_config.get("data_source_id")
 
+        # Region hint for any default boto3 client the store constructs. Only an explicit
+        # ``region_name`` config is threaded through; when absent, ``None`` is passed so boto3
+        # resolves the region itself. Injected clients bypass this and use their own region setup.
+        self._region = kb_config.get("region_name")
+
         # The runtime client is built eagerly: search is the read path every store exercises. A
         # default client is only constructed when none was injected.
         self._runtime_client: AgentsforBedrockRuntimeClient = kb_config.get("runtime_client") or boto3.client(
-            "bedrock-agent-runtime"
+            "bedrock-agent-runtime", region_name=self._region
         )
+
+        # The knowledge base type — either provided in config or resolved in ``initialize()``.
+        self._kb_type: str | None = kb_config.get("knowledge_base_type")
 
         if self.writable:
             self._validate_write_config()
@@ -129,6 +172,9 @@ class BedrockKnowledgeBaseStore(MemoryStore):
         self.scope = store_config.get("scope")
         self.scope_metadata_key = kb_config.get("scope_metadata_key") or "namespace"
         self.filter = store_config.get("filter")
+        self.access_control_list: list[BedrockKnowledgeBaseAccessControlEntry] | None = store_config.get(
+            "access_control_list"
+        )
 
     def _resolve_filter(self) -> dict[str, Any] | None:
         """Resolve the effective retrieval filter for a search.
@@ -142,6 +188,30 @@ class BedrockKnowledgeBaseStore(MemoryStore):
             return {"equals": {"key": self.scope_metadata_key, "value": self.scope}}
         return None
 
+    async def initialize(self) -> None:
+        """Resolve the knowledge base type via ``GetKnowledgeBase`` and cache the result.
+
+        Idempotent: no-op when the type is already known (either from config or a prior call).
+        When the store is registered with a ``MemoryManager``, this runs at agent construction so
+        permission or connectivity issues surface early. Standalone callers get the same check on
+        first ``search()``.
+        """
+        if self._kb_type is not None:
+            return
+
+        try:
+            agent_client = self._get_agent_client()
+            response = await asyncio.to_thread(agent_client.get_knowledge_base, knowledgeBaseId=self._knowledge_base_id)
+            self._kb_type = response["knowledgeBase"]["knowledgeBaseConfiguration"]["type"]
+        except Exception as error:
+            logger.error(
+                "store=<%s>, knowledge_base_id=<%s>, error=<%s> | knowledge base type detection failed",
+                self.name,
+                self._knowledge_base_id,
+                error,
+            )
+            raise
+
     async def search(self, query: str, options: SearchOptions | None = None) -> list[MemoryEntry]:
         """Search the knowledge base for entries matching the query.
 
@@ -154,6 +224,11 @@ class BedrockKnowledgeBaseStore(MemoryStore):
             user-provided attributes plus two reserved synthetic keys: ``_relevance_score`` (number)
             and ``_source_location`` (Bedrock retrieval location object).
 
+            When the store sets ``min_score`` or ``max_score``, results are filtered on that bound
+            after the knowledge base retrieval, so fewer than ``max_search_results`` entries may come
+            back, and a query the knowledge base has no good answer for can legitimately return none.
+            A result the knowledge base did not score is kept.
+
         Raises:
             ValueError: If ``options.max_search_results`` is less than 1.
         """
@@ -163,19 +238,23 @@ class BedrockKnowledgeBaseStore(MemoryStore):
         limit = caller_max or self.max_search_results or DEFAULT_MAX_SEARCH_RESULTS
         filter_ = self._resolve_filter()
 
-        vector_search_configuration: dict[str, Any] = {"numberOfResults": limit}
+        search_configuration: dict[str, Any] = {"numberOfResults": limit}
         if filter_:
-            vector_search_configuration["filter"] = filter_
+            search_configuration["filter"] = filter_
+
+        # A managed knowledge base takes ``managedSearchConfiguration``, a vector one
+        # ``vectorSearchConfiguration``; both accept the same fields, so only the wrapping key differs.
+        await self.initialize()
+        managed = self._kb_type == "MANAGED"
+        config_key = "managedSearchConfiguration" if managed else "vectorSearchConfiguration"
+        retrieval_configuration = {config_key: search_configuration}
 
         try:
-            response = self._runtime_client.retrieve(
+            response = await asyncio.to_thread(
+                self._runtime_client.retrieve,
                 knowledgeBaseId=self._knowledge_base_id,
                 retrievalQuery={"text": query},
-                retrievalConfiguration={
-                    "vectorSearchConfiguration": cast(
-                        "KnowledgeBaseVectorSearchConfigurationTypeDef", vector_search_configuration
-                    )
-                },
+                retrievalConfiguration=cast("KnowledgeBaseRetrievalConfigurationTypeDef", retrieval_configuration),
             )
         except Exception as error:
             logger.error(
@@ -186,19 +265,34 @@ class BedrockKnowledgeBaseStore(MemoryStore):
             )
             raise
 
+        results = response.get("retrievalResults") or []
         entries: list[MemoryEntry] = []
-        for result in response.get("retrievalResults") or []:
+        for result in results:
+            score = result.get("score")
+            if not _passes_score_bound(score, self.min_score, self.max_score):
+                continue
+
             metadata: Metadata = {}
             if result.get("metadata"):
                 for key, value in result["metadata"].items():
                     metadata[key] = value
             if result.get("location"):
                 metadata["_source_location"] = result["location"]
-            if result.get("score") is not None:
-                metadata["_relevance_score"] = result["score"]
+            if score is not None:
+                metadata["_relevance_score"] = score
 
             content = (result.get("content") or {}).get("text") or ""
             entries.append(MemoryEntry(content=content, metadata=metadata))
+
+        if self.min_score is not None or self.max_score is not None:
+            logger.debug(
+                "store=<%s>, min_score=<%s>, max_score=<%s>, retrieved=<%d>, kept=<%d> | score bound applied",
+                self.name,
+                self.min_score,
+                self.max_score,
+                len(results),
+                len(entries),
+            )
 
         return entries
 
@@ -231,7 +325,7 @@ class BedrockKnowledgeBaseStore(MemoryStore):
         # way the store mints the document's identifier (CUSTOM: a UUID; S3: the content object's URI)
         # and returns it, so the caller has a stable handle to the document Bedrock now tracks.
         if data_source_type == "S3":
-            content_uri, sidecar_uri = self._upload_s3_objects(content, metadata)
+            content_uri, sidecar_uri = await self._upload_s3_objects(content, metadata)
             document = self._build_s3_document(content_uri, sidecar_uri)
             document_id = content_uri
         else:
@@ -239,7 +333,9 @@ class BedrockKnowledgeBaseStore(MemoryStore):
             document = self._build_custom_document(document_id, content, metadata)
 
         try:
-            self._get_agent_client().ingest_knowledge_base_documents(
+            agent_client = self._get_agent_client()
+            await asyncio.to_thread(
+                agent_client.ingest_knowledge_base_documents,
                 knowledgeBaseId=self._knowledge_base_id,
                 dataSourceId=data_source_id,
                 documents=[cast("KnowledgeBaseDocumentTypeDef", document)],
@@ -254,11 +350,31 @@ class BedrockKnowledgeBaseStore(MemoryStore):
                 data_source_type,
                 error,
             )
+            if self._is_missing_acl_error(error):
+                raise ValueError(
+                    "BedrockKnowledgeBaseStore: ingestion was rejected because the data source has ACL awareness "
+                    "enabled but this store has no access_control_list configured. Set access_control_list in the "
+                    "store config to write to an ACL-enabled data source."
+                ) from error
             raise
 
         return BedrockKnowledgeBaseAddResult(document_id=document_id)
 
-    def _upload_s3_objects(self, content: str, metadata: Metadata | None) -> tuple[str, str | None]:
+    def _is_missing_acl_error(self, error: Exception) -> bool:
+        """Return whether ``error`` is Bedrock rejecting a write for a missing access control list.
+
+        True only when this store has no :attr:`access_control_list` configured and the failure is a
+        ``ValidationException`` whose message names the access control list, so the caller can be
+        pointed at the field rather than left with the raw Bedrock error.
+        """
+        if self.access_control_list is not None or not isinstance(error, ClientError):
+            return False
+        bedrock_error = error.response.get("Error", {})
+        if bedrock_error.get("Code") != "ValidationException":
+            return False
+        return "accesscontrollist" in bedrock_error.get("Message", "").lower()
+
+    async def _upload_s3_objects(self, content: str, metadata: Metadata | None) -> tuple[str, str | None]:
         """Upload the objects that back one S3 ingestion and return their ``s3://`` URIs.
 
         A single ``add`` produces up to two objects: the content (always written, as a ``.txt``
@@ -274,23 +390,30 @@ class BedrockKnowledgeBaseStore(MemoryStore):
         prefix = s3["prefix"] if s3["prefix"].endswith("/") else f"{s3['prefix']}/"
         key = f"{prefix}{_new_id()}.txt"
 
-        content_uri = self._put_object(s3, key, content, "text/plain; charset=utf-8")
+        content_uri = await self._put_object(s3, key, content, "text/plain; charset=utf-8")
 
         attributes = self._build_s3_sidecar_attributes(metadata)
-        if not attributes:
+        access_control_list = self._build_s3_sidecar_acl()
+        # A sidecar is written only when there is something to put in it: scope/metadata attributes,
+        # an ACL, or both.
+        if not attributes and not access_control_list:
             return content_uri, None
 
         # The sidecar must sit beside the source object and be named ``<object-key>.metadata.json``.
         # ``separators=(",", ":")`` emits compact, no-whitespace JSON for the sidecar body.
-        sidecar = json.dumps({"metadataAttributes": attributes}, separators=(",", ":"))
-        sidecar_uri = self._put_object(s3, f"{key}.metadata.json", sidecar, "application/json")
+        sidecar_body: dict[str, Any] = {"metadataAttributes": attributes}
+        if access_control_list:
+            sidecar_body["accessControlList"] = access_control_list
+        sidecar = json.dumps(sidecar_body, separators=(",", ":"))
+        sidecar_uri = await self._put_object(s3, f"{key}.metadata.json", sidecar, "application/json")
         return content_uri, sidecar_uri
 
-    def _put_object(self, s3: BedrockKnowledgeBaseS3Config, key: str, body: str, content_type: str) -> str:
+    async def _put_object(self, s3: BedrockKnowledgeBaseS3Config, key: str, body: str, content_type: str) -> str:
         """Upload a single object to the configured bucket and return its ``s3://`` URI."""
         bucket = s3["bucket"]
         try:
-            self._get_s3_client().put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type)
+            s3_client = self._get_s3_client()
+            await asyncio.to_thread(s3_client.put_object, Bucket=bucket, Key=key, Body=body, ContentType=content_type)
         except Exception as error:
             logger.error(
                 "store=<%s>, uri=<s3://%s/%s>, error=<%s> | S3 upload failed before ingestion",
@@ -365,6 +488,16 @@ class BedrockKnowledgeBaseStore(MemoryStore):
         """
         attrs = self._resolve_attributes(metadata)
 
+        # An inline ACL travels under the ``IN_LINE_ATTRIBUTE`` metadata, which Bedrock requires to
+        # carry at least one inline attribute, so an ACL with no scope or caller metadata has no valid
+        # inline representation. Point the caller at the fix rather than letting a cryptic ingest-time
+        # validation error surface. (S3 sidecars have no such requirement; this applies to CUSTOM only.)
+        if self.access_control_list and not attrs:
+            raise ValueError(
+                "BedrockKnowledgeBaseStore: an inline access_control_list requires at least one metadata "
+                "attribute, but this CUSTOM write has none. Set a scope or pass metadata to add()."
+            )
+
         document: dict[str, Any] = {
             "content": {
                 "dataSourceType": "CUSTOM",
@@ -379,11 +512,17 @@ class BedrockKnowledgeBaseStore(MemoryStore):
             },
         }
 
+        # The metadata block uses one ``type`` for both inline attributes and the ACL. ``attrs`` is
+        # guaranteed non-empty whenever an ACL is present (the guard above), so ``inlineAttributes``
+        # is never emitted empty. ``access_control_list`` entries pass straight through to Bedrock.
         if attrs:
-            document["metadata"] = {
+            document_metadata: dict[str, Any] = {
                 "type": "IN_LINE_ATTRIBUTE",
                 "inlineAttributes": [{"key": key, "value": value} for key, value in attrs],
             }
+            if self.access_control_list:
+                document_metadata["accessControlList"] = self.access_control_list
+            document["metadata"] = document_metadata
 
         return document
 
@@ -392,14 +531,28 @@ class BedrockKnowledgeBaseStore(MemoryStore):
 
         ``includeForEmbedding`` is ``False`` so the attribute is stored for filtering only and does
         not influence the embedding (matching how inline attributes behave for ``CUSTOM`` documents).
-        Returns an empty map when there's nothing to attach; :meth:`_upload_s3_objects` treats that as
-        "no sidecar" and skips writing the second object.
+        Returns an empty map when there's nothing to attach; :meth:`_upload_s3_objects` skips writing
+        the sidecar only when there is also no ACL to record.
         """
         attrs = self._resolve_attributes(metadata)
         attributes: dict[str, dict[str, Any]] = {}
         for key, value in attrs:
             attributes[key] = {"value": value, "includeForEmbedding": False}
         return attributes
+
+    def _build_s3_sidecar_acl(self) -> list[dict[str, Any]]:
+        """Build the ``accessControlList`` array for an S3 ``.metadata.json`` sidecar.
+
+        The S3 sidecar names ACL fields ``Name``/``Type``/``Access`` (capitalized), unlike the
+        lowercase keys the ``CUSTOM`` inline document takes, so :attr:`access_control_list` entries are
+        translated here. Returns an empty list when no ACL is configured.
+        """
+        if not self.access_control_list:
+            return []
+        return [
+            {"Name": entry["name"], "Type": entry["type"], "Access": entry["access"]}
+            for entry in self.access_control_list
+        ]
 
     def _validate_write_config(self) -> tuple[str, str]:
         """Validate the write configuration and return ``(data_source_id, data_source_type)``.
@@ -429,19 +582,21 @@ class BedrockKnowledgeBaseStore(MemoryStore):
     def _get_s3_client(self) -> S3Client:
         """Return the S3 client, constructing a default one lazily on first use.
 
-        A default client is built with no extra configuration. Callers needing a specific region,
-        credentials, or endpoint build the client themselves and inject it via the ``s3`` config.
+        A default client is built with no extra configuration beyond the resolved region. Callers
+        needing specific credentials or an endpoint build the client themselves and inject it via
+        the ``s3`` config.
         """
         if self._s3_client is None:
-            self._s3_client = boto3.client("s3")
+            self._s3_client = boto3.client("s3", region_name=self._region)
         return self._s3_client
 
     def _get_agent_client(self) -> AgentsforBedrockClient:
         """Return the agent client, constructing a default one lazily on first use.
 
-        A default client is built with no extra configuration. Callers needing a specific region,
-        credentials, or endpoint build the client themselves and inject it via ``agent_client``.
+        A default client is built with no extra configuration beyond the resolved region. Callers
+        needing specific credentials or an endpoint build the client themselves and inject it via
+        ``agent_client``.
         """
         if self._agent_client is None:
-            self._agent_client = boto3.client("bedrock-agent")
+            self._agent_client = boto3.client("bedrock-agent", region_name=self._region)
         return self._agent_client

@@ -11,6 +11,7 @@ import type { MessageData } from '../../types/messages.js'
 import { InvokeModelStage } from '../../middleware/index.js'
 import type { InvokeModelContext } from '../../middleware/index.js'
 import { createMockAgent } from '../../__fixtures__/agent-helpers.js'
+import { anyTrackingId } from '../../__fixtures__/message-helpers.js'
 
 function createMockStore(
   name: string,
@@ -595,6 +596,7 @@ describe('MemoryManager', () => {
 
       const result = await addTool(mm).invoke({ entries: ['a', 'b'] })
       expect(result).toStrictEqual({ accepted: 2 })
+      await mm.flush()
     })
 
     it('add tool with waitForWrites: false returns accepted even when a store write fails (swallows it)', async () => {
@@ -608,26 +610,83 @@ describe('MemoryManager', () => {
 
       const result = await addTool(mm).invoke({ entries: ['a', 'b'] })
       expect(result).toStrictEqual({ accepted: 2 })
+      await mm.flush()
+    })
+  })
+
+  describe('flush', () => {
+    function addTool(mm: MemoryManager): InvokableTool<{ entries: string[] }, unknown> {
+      return mm.getTools().find((t) => t.name === 'add_memory') as never
+    }
+
+    it('awaits fire-and-forget add tool writes', async () => {
+      let release!: () => void
+      const released = new Promise<void>((resolve) => (release = resolve))
+      let completed = false
+      const store = createMockStore('notes', { writable: true })
+      vi.mocked(store.add!).mockImplementation(async () => {
+        await released
+        completed = true
+      })
+      const mm = new MemoryManager({ stores: [store], addToolConfig: { waitForWrites: false } })
+
+      await addTool(mm).invoke({ entries: ['fact'] })
+
+      let flushDone = false
+      const flushed = mm.flush().then(() => (flushDone = true))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(flushDone).toBe(false)
+      expect(completed).toBe(false)
+
+      release()
+      await flushed
+      expect(completed).toBe(true)
+    })
+
+    it('awaits fire-and-forget writes started while it waits', async () => {
+      const releases: (() => void)[] = []
+      const completed: string[] = []
+      const store = createMockStore('notes', { writable: true })
+      vi.mocked(store.add!).mockImplementation(async (content: string) => {
+        await new Promise<void>((resolve) => releases.push(resolve))
+        completed.push(content)
+      })
+      const mm = new MemoryManager({ stores: [store], addToolConfig: { waitForWrites: false } })
+
+      await addTool(mm).invoke({ entries: ['first'] })
+      let flushDone = false
+      const flushed = mm.flush().then(() => (flushDone = true))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await addTool(mm).invoke({ entries: ['second'] })
+      await vi.waitFor(() => expect(releases).toHaveLength(2))
+      releases[0]!()
+      await vi.waitFor(() => expect(completed).toStrictEqual(['first']))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(flushDone).toBe(false)
+
+      releases[1]!()
+      await flushed
+      expect(completed).toStrictEqual(['first', 'second'])
     })
   })
 
   describe('initAgent', () => {
-    it('does not throw', () => {
+    it('does not throw', async () => {
       const mm = new MemoryManager({ stores: [createMockStore('test')] })
-      expect(() => mm.initAgent(createMockAgent())).not.toThrow()
+      await expect(mm.initAgent(createMockAgent())).resolves.not.toThrow()
     })
 
-    it('does not register injection middleware when injection is disabled', () => {
+    it('does not register injection middleware when injection is disabled', async () => {
       const mm = new MemoryManager({ stores: [createMockStore('test')], injection: false })
       const addMiddleware = vi.fn()
-      mm.initAgent(createMockAgent({ extra: { addMiddleware } as never }))
+      await mm.initAgent(createMockAgent({ extra: { addMiddleware } as never }))
       expect(addMiddleware).not.toHaveBeenCalled()
     })
 
-    it('registers an InvokeModelStage input middleware when injection is enabled', () => {
+    it('registers an InvokeModelStage input middleware when injection is enabled', async () => {
       const mm = new MemoryManager({ stores: [createMockStore('test')], injection: true })
       const addMiddleware = vi.fn()
-      mm.initAgent(createMockAgent({ extra: { addMiddleware } as never }))
+      await mm.initAgent(createMockAgent({ extra: { addMiddleware } as never }))
 
       expect(addMiddleware).toHaveBeenCalledTimes(1)
       expect(addMiddleware.mock.calls[0]![0]).toBe(InvokeModelStage.Input)
@@ -639,7 +698,7 @@ describe('MemoryManager', () => {
       const mm = new MemoryManager({ stores: [store], injection: true })
       const addMiddleware = vi.fn()
       const agent = createMockAgent({ extra: { addMiddleware } as never })
-      mm.initAgent(agent)
+      await mm.initAgent(agent)
 
       const handler = addMiddleware.mock.calls[0]![1] as (ctx: InvokeModelContext) => Promise<InvokeModelContext>
       const messages = [
@@ -649,13 +708,14 @@ describe('MemoryManager', () => {
       const result = await handler({ messages, agent } as unknown as InvokeModelContext)
 
       expect(result.messages.map((m) => m.toJSON())).toStrictEqual([
-        { role: 'assistant', content: [{ text: 'prior' }] },
+        { role: 'assistant', content: [{ text: 'prior' }], trackingId: anyTrackingId },
         {
           role: 'user',
           content: [
-            { text: '<memory>\n<entry source="s">dark mode preferred</entry>\n</memory>' },
             { text: 'what is my plan' },
+            { text: '\n\n<memory>\n<entry source="s">dark mode preferred</entry>\n</memory>' },
           ],
+          trackingId: anyTrackingId,
         },
       ])
       expect(store.search).toHaveBeenCalledWith('what is my plan', { maxSearchResults: 5 })

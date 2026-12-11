@@ -39,7 +39,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from strands._middleware.stages import InvokeModelContext, InvokeModelStage
+from strands._async import run_async
+from strands.agent.invocation_context import _create_invocation_context, _reached_limit
 from strands.hooks.events import AfterInvocationEvent, MessageAddedEvent
 from strands.hooks.registry import HookOrder
 from strands.memory import AggregateMemoryError
@@ -53,8 +54,14 @@ from strands.memory.types import (
     MemoryEntry,
     MemoryInjectionConfig,
     MemorySearchOptions,
+    MemoryStore,
     MemoryToolConfig,
+    Metadata,
+    SearchOptions,
+    _has_method,
+    _has_write_sink,
 )
+from strands.middleware.stages import InvokeModelContext, InvokeModelStage
 from strands.tools.decorator import tool
 
 # --------------------------------------------------------------------------- #
@@ -199,17 +206,18 @@ class _FakeAgent:
     """Minimal agent stand-in for ``init_agent`` wiring.
 
     The manager uses ``agent.add_hook(callback, event_type, *, order=...)``,
-    ``agent.model``, and ``agent._middleware_registry.add_middleware(...)`` (for
+    ``agent.aux_model``, and ``agent.add_middleware(...)`` (for
     default-on injection). Recorded hooks are kept as ``(callback, event_type,
-    order)`` triples so tests can fire the matching events manually; the
-    middleware registry is a mock so injection registration is a no-op here.
+    order)`` triples so tests can fire the matching events manually;
+    ``add_middleware`` is a mock so injection registration is a no-op here.
     """
 
-    def __init__(self, model: Any = None) -> None:
+    def __init__(self, model: Any = None, aux_model: Any = None) -> None:
         self.model = model
+        self.aux_model = aux_model if aux_model is not None else model
         self.state = MagicMock()
         self.hooks: list[tuple[Any, Any, float]] = []
-        self._middleware_registry = MagicMock()
+        self.add_middleware = MagicMock()
 
     def add_hook(self, callback: Any, event_type: Any = None, *, order: float = HookOrder.DEFAULT) -> None:
         self.hooks.append((callback, event_type, order))
@@ -260,6 +268,100 @@ def test_constructor_raises_when_writable_without_write_sink():
     broken = _store("broken", writable=True, sinks=set())
     with pytest.raises(Exception, match="no add or add_messages"):
         MemoryManager(stores=[broken])
+
+
+@pytest.mark.asyncio
+async def test_memory_store_subclass_inherited_defaults_are_not_capabilities():
+    """A ``MemoryStore`` subclass implementing only ``search`` is a read-only store.
+
+    Guards https://github.com/strands-agents/harness-sdk/issues/3965: the optional
+    protocol methods carry default bodies so explicit subclasses are instantiable
+    under static type checkers, and an inherited default must not register as an
+    implemented capability.
+    """
+
+    class SearchOnlyStore(MemoryStore):
+        def __init__(self) -> None:
+            self.name = "search-only"
+            self.description = None
+            self.max_search_results = None
+            self.writable = False
+            self.extraction = None
+
+        async def search(self, query: str, options: SearchOptions | None = None) -> list[MemoryEntry]:
+            return []
+
+    store = SearchOnlyStore()
+    for method in ("add", "add_messages", "initialize", "get_tools"):
+        assert not _has_method(store, method)
+    assert not _has_write_sink(store)
+
+    mm = MemoryManager(stores=[store])
+    assert "add_memory" not in _tool_names(mm)
+    with pytest.raises(Exception, match="no writable store matched"):
+        await mm.add("fact")
+
+
+@pytest.mark.asyncio
+async def test_memory_store_subclass_detects_only_overridden_optional_methods():
+    """A subclass overriding some optional methods exposes only those it overrides.
+
+    Guards https://github.com/strands-agents/harness-sdk/issues/3965: a store that
+    implements ``add`` but inherits ``add_messages`` / ``initialize`` / ``get_tools``
+    is a writable ``add`` sink that contributes no store-specific tools -- the
+    inherited defaults must not be mistaken for overrides.
+    """
+    added: list[str] = []
+
+    class AddOnlyStore(MemoryStore):
+        def __init__(self) -> None:
+            self.name = "add-only"
+            self.description = None
+            self.max_search_results = None
+            self.writable = True
+            self.extraction = None
+
+        async def search(self, query: str, options: SearchOptions | None = None) -> list[MemoryEntry]:
+            return []
+
+        async def add(self, content: str, metadata: Metadata | None = None) -> None:
+            added.append(content)
+
+    store = AddOnlyStore()
+    assert _has_method(store, "add")
+    assert _has_write_sink(store)
+    for method in ("add_messages", "initialize", "get_tools"):
+        assert not _has_method(store, method)
+
+    mm = MemoryManager(stores=[store], add_tool_config=True)
+    assert "add_memory" in _tool_names(mm)
+    # The inherited ``get_tools`` default must not be invoked, so no store tools appear.
+    assert _tool_names(mm) == ["search_memory", "add_memory"]
+
+    await mm.add("user likes tea")
+    assert added == ["user likes tea"]
+
+
+@pytest.mark.asyncio
+async def test_inherited_optional_method_defaults_are_callable_and_inert():
+    """The inherited default bodies are safe to call directly.
+
+    ``initialize`` is a no-op and ``get_tools`` yields nothing; the write sinks
+    raise ``NotImplementedError`` naming the store, since the manager filters them
+    out via ``_has_method`` and only a direct call reaches the default.
+    """
+
+    class SearchOnlyStore(MemoryStore):
+        async def search(self, query: str, options: SearchOptions | None = None) -> list[MemoryEntry]:
+            return []
+
+    store = SearchOnlyStore()
+    assert await store.initialize() is None
+    assert store.get_tools() == []
+    with pytest.raises(NotImplementedError, match="SearchOnlyStore does not implement add"):
+        await store.add("fact")
+    with pytest.raises(NotImplementedError, match="SearchOnlyStore does not implement add_messages"):
+        await store.add_messages([])
 
 
 def test_constructor_raises_when_add_tool_enabled_but_no_store_implements_add():
@@ -410,7 +512,7 @@ async def test_init_agent_extraction_true_defaults_to_interval_of_five():
     store = _store("s", writable=True, sinks={"add_messages"}, extraction=True)
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     await _add_messages(agent, _user_msg("a"))
     for _turn in range(4):
@@ -429,7 +531,7 @@ async def test_init_agent_extraction_true_on_add_only_store_uses_model_extractor
     store = _store("s", writable=True, sinks={"add"}, extraction=True)
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     binding = mm._extraction_stores[0]
     assert isinstance(binding.config.extractor, ModelExtractor)
@@ -922,7 +1024,7 @@ async def test_add_tool_wait_for_writes_false_returns_accepted_count():
     result = await _tool_named(mm, "add_memory")(entries=["a", "b"])
 
     assert result == {"accepted": 2}
-    await asyncio.sleep(0.05)  # let fire-and-forget writes drain
+    await mm.flush()
 
 
 @pytest.mark.asyncio
@@ -933,7 +1035,25 @@ async def test_add_tool_wait_for_writes_false_returns_accepted_even_when_a_write
     result = await _tool_named(mm, "add_memory")(entries=["a", "b"])
 
     assert result == {"accepted": 2}
-    await asyncio.sleep(0.05)  # let the (swallowed) failing writes drain
+    await mm.flush()
+
+
+def test_add_tool_wait_for_writes_false_write_finishes_before_a_sync_entry_point_returns():
+    completed = {"v": False}
+
+    async def add_impl(content: str, _metadata: Any = None) -> None:
+        await asyncio.sleep(0.01)
+        completed["v"] = True
+
+    store = _store("notes", writable=True)
+    store.add.side_effect = add_impl
+    mm = MemoryManager(stores=[store], add_tool_config=MemoryAddToolConfig(wait_for_writes=False))
+
+    # ``run_async`` is the temporary loop behind ``Agent(...)``, direct tool calls, and sync multi-agent calls.
+    result = run_async(lambda: _tool_named(mm, "add_memory")(entries=["fact"]))
+
+    assert result == {"accepted": 1}
+    assert completed["v"] is True
 
 
 # --------------------------------------------------------------------------- #
@@ -941,17 +1061,19 @@ async def test_add_tool_wait_for_writes_false_returns_accepted_even_when_a_write
 # --------------------------------------------------------------------------- #
 
 
-def test_init_agent_does_not_throw_without_extraction():
+@pytest.mark.asyncio
+async def test_init_agent_does_not_throw_without_extraction():
     mm = MemoryManager(stores=[_store("test")])
-    mm.init_agent(_FakeAgent())  # should not raise
+    await mm.init_agent(_FakeAgent())  # should not raise
 
 
-def test_init_agent_registers_no_hooks_when_no_store_has_extraction():
+@pytest.mark.asyncio
+async def test_init_agent_registers_no_hooks_when_no_store_has_extraction():
     store = _store("s", writable=True, sinks={"add"})
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
 
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     assert agent.hooks == []
 
@@ -961,7 +1083,7 @@ async def test_init_agent_no_extractor_passthrough_hands_raw_batch_to_add_messag
     store = _store("s", writable=True, sinks={"add_messages"}, extraction=ExtractionConfig(trigger=InvocationTrigger()))
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     await _add_messages(agent, _user_msg("I prefer dark mode"), _assistant_msg("Noted"))
     await _fire_invocation(agent, mm)
@@ -987,7 +1109,7 @@ async def test_init_agent_extractor_route_writes_each_entry_via_add():
     )
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     await _add_messages(agent, _user_msg("something happened"))
     await _fire_invocation(agent, mm)
@@ -998,7 +1120,7 @@ async def test_init_agent_extractor_route_writes_each_entry_via_add():
 
 
 @pytest.mark.asyncio
-async def test_init_agent_passes_agent_model_as_default_model_to_extractor():
+async def test_init_agent_passes_agent_aux_model_as_default_model_to_extractor():
     extractor = _make_extractor([])
     store = _store(
         "s",
@@ -1007,9 +1129,9 @@ async def test_init_agent_passes_agent_model_as_default_model_to_extractor():
         extraction=ExtractionConfig(trigger=InvocationTrigger(), extractor=extractor),
     )
     mm = MemoryManager(stores=[store])
-    fake_model = SimpleNamespace(id="model")
-    agent = _FakeAgent(model=fake_model)
-    mm.init_agent(agent)
+    fake_aux_model = SimpleNamespace(id="aux")
+    agent = _FakeAgent(model=SimpleNamespace(id="model"), aux_model=fake_aux_model)
+    await mm.init_agent(agent)
 
     await _add_messages(agent, _user_msg("hi"))
     await _fire_invocation(agent, mm)
@@ -1017,7 +1139,7 @@ async def test_init_agent_passes_agent_model_as_default_model_to_extractor():
     extractor.extract.assert_called_once()
     context = _extractor_context(extractor.extract.call_args)
     assert context is not None
-    assert context.default_model is fake_model
+    assert context.default_model is fake_aux_model
 
 
 @pytest.mark.asyncio
@@ -1027,7 +1149,7 @@ async def test_init_agent_interval_trigger_fires_every_n_invocations():
     )
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     # Fire the raw hook (not the flushing helper) so we observe interval gating.
     await _add_messages(agent, _user_msg("a"))
@@ -1045,7 +1167,7 @@ async def test_init_agent_accepts_a_single_trigger_not_wrapped_in_a_list():
     store = _store("s", writable=True, sinks={"add_messages"}, extraction=ExtractionConfig(trigger=InvocationTrigger()))
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     await _add_messages(agent, _user_msg("hi"))
     await _fire_invocation(agent, mm)
@@ -1063,7 +1185,7 @@ async def test_init_agent_composes_multiple_triggers_fires_on_any():
     )
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     await _add_messages(agent, _user_msg("a"))
     await _fire_invocation(agent, mm)
@@ -1076,7 +1198,7 @@ async def test_init_agent_composes_multiple_triggers_fires_on_any():
 async def test_flush_is_a_no_op_when_extraction_is_not_configured():
     store = _store("s", writable=True, sinks={"add"})
     mm = MemoryManager(stores=[store])
-    mm.init_agent(_FakeAgent())
+    await mm.init_agent(_FakeAgent())
 
     assert await mm.flush() is None
 
@@ -1088,7 +1210,7 @@ async def test_flush_force_extracts_a_buffered_tail_whose_trigger_never_fired():
     )
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     await _add_messages(agent, _user_msg("a"))
     await _invoke_all(agent, AfterInvocationEvent(agent=agent))  # count 1, no fire
@@ -1107,7 +1229,7 @@ async def test_flush_does_not_re_extract_messages_already_processed():
     store = _store("s", writable=True, sinks={"add_messages"}, extraction=ExtractionConfig(trigger=InvocationTrigger()))
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     await _add_messages(agent, _user_msg("a"))
     await _fire_invocation(agent, mm)  # already extracted + flushed
@@ -1130,11 +1252,35 @@ async def test_init_agent_background_save_does_not_block_hook_and_flush_awaits_i
     store.add_messages.side_effect = add_messages_impl
     mm = MemoryManager(stores=[store])
     agent = _FakeAgent()
-    mm.init_agent(agent)
+    await mm.init_agent(agent)
 
     await _add_messages(agent, _user_msg("hello"))
     # Fire the hook directly: it must return while the store write hangs.
     await _invoke_all(agent, AfterInvocationEvent(agent=agent))
+
+    flushed = asyncio.ensure_future(mm.flush())
+    await asyncio.sleep(0)
+    assert completed["v"] is False
+
+    release.set()
+    await flushed
+    assert completed["v"] is True
+
+
+@pytest.mark.asyncio
+async def test_flush_awaits_fire_and_forget_add_tool_writes():
+    release = asyncio.Event()
+    completed = {"v": False}
+
+    async def add_impl(content: str, _metadata: Any = None) -> None:
+        await release.wait()
+        completed["v"] = True
+
+    store = _store("notes", writable=True)
+    store.add.side_effect = add_impl
+    mm = MemoryManager(stores=[store], add_tool_config=MemoryAddToolConfig(wait_for_writes=False))
+
+    await _tool_named(mm, "add_memory")(entries=["fact"])
 
     flushed = asyncio.ensure_future(mm.flush())
     await asyncio.sleep(0)
@@ -1175,11 +1321,11 @@ class _InjectionAgent:
 
     def __init__(self) -> None:
         self.state = MagicMock()
-        self._middleware_registry = MagicMock()
+        self.add_middleware = MagicMock()
 
     @property
     def add_middleware_calls(self) -> Any:
-        return self._middleware_registry.add_middleware.call_args_list
+        return self.add_middleware.call_args_list
 
 
 def _invoke_ctx(messages: list[dict], agent: Any) -> Any:
@@ -1190,6 +1336,7 @@ def _invoke_ctx(messages: list[dict], agent: Any) -> Any:
         tool_specs=[],
         tool_choice=None,
         invocation_state={},
+        model=getattr(agent, "model", None),
     )
 
 
@@ -1223,17 +1370,19 @@ def test_injection_config_object_passes_through_unchanged():
 # --- init_agent registration ---
 
 
-def test_init_agent_does_not_register_injection_middleware_when_disabled():
+@pytest.mark.asyncio
+async def test_init_agent_does_not_register_injection_middleware_when_disabled():
     agent = _InjectionAgent()
-    MemoryManager(stores=[_store("s")], injection=False).init_agent(agent)
-    agent._middleware_registry.add_middleware.assert_not_called()
+    await MemoryManager(stores=[_store("s")], injection=False).init_agent(agent)
+    agent.add_middleware.assert_not_called()
 
 
-def test_init_agent_registers_invoke_model_input_middleware_when_enabled():
+@pytest.mark.asyncio
+async def test_init_agent_registers_invoke_model_input_middleware_when_enabled():
     agent = _InjectionAgent()
-    MemoryManager(stores=[_store("s")], injection=True).init_agent(agent)
+    await MemoryManager(stores=[_store("s")], injection=True).init_agent(agent)
 
-    agent._middleware_registry.add_middleware.assert_called_once()
+    agent.add_middleware.assert_called_once()
     stage_or_phase, handler = agent.add_middleware_calls[0].args
     assert stage_or_phase is InvokeModelStage.Input
     assert callable(handler)
@@ -1243,7 +1392,7 @@ def test_init_agent_registers_invoke_model_input_middleware_when_enabled():
 async def test_init_agent_wires_middleware_to_provide_pipeline_folds_a_search_hit():
     store = _store("s", entries=[MemoryEntry(content="dark mode preferred")])
     agent = _InjectionAgent()
-    MemoryManager(stores=[store], injection=True).init_agent(agent)
+    await MemoryManager(stores=[store], injection=True).init_agent(agent)
 
     handler = agent.add_middleware_calls[0].args[1]
     messages = [_assistant_msg("prior"), _user_msg("what is my plan")]
@@ -1254,8 +1403,8 @@ async def test_init_agent_wires_middleware_to_provide_pipeline_folds_a_search_hi
         {
             "role": "user",
             "content": [
-                {"text": '<memory>\n<entry source="s">dark mode preferred</entry>\n</memory>'},
                 {"text": "what is my plan"},
+                {"text": '\n\n<memory>\n<entry source="s">dark mode preferred</entry>\n</memory>'},
             ],
         },
     ]
@@ -1269,7 +1418,7 @@ async def test_init_agent_forwards_trigger_to_registered_middleware():
     # configured trigger is forwarded into the registered middleware.
     store = _store("s", entries=[MemoryEntry(content="fact")])
     agent = _InjectionAgent()
-    MemoryManager(stores=[store], injection=MemoryInjectionConfig(trigger="everyTurn")).init_agent(agent)
+    await MemoryManager(stores=[store], injection=MemoryInjectionConfig(trigger="everyTurn")).init_agent(agent)
 
     handler = agent.add_middleware_calls[0].args[1]
     tool_result = _tool_result_msg()
@@ -1282,7 +1431,10 @@ async def test_init_agent_forwards_trigger_to_registered_middleware():
         {"role": "assistant", "content": [{"text": "prev"}]},
         {
             "role": "user",
-            "content": [tool_result["content"][0], {"text": '<memory>\n<entry source="s">fact</entry>\n</memory>'}],
+            "content": [
+                tool_result["content"][0],
+                {"text": '<memory>\n<entry source="s">fact</entry>\n</memory>'},
+            ],
         },
     ]
     assert store.search.call_args.args[0] == "prev"
@@ -1293,7 +1445,7 @@ async def test_init_agent_default_trigger_skips_tool_result_turn():
     # Default trigger is 'userTurn': a tool-result turn must be left untouched (no search, no fold).
     store = _store("s", entries=[MemoryEntry(content="fact")])
     agent = _InjectionAgent()
-    MemoryManager(stores=[store], injection=True).init_agent(agent)
+    await MemoryManager(stores=[store], injection=True).init_agent(agent)
 
     handler = agent.add_middleware_calls[0].args[1]
     messages = [_user_msg("task"), _assistant_msg("prev"), _tool_result_msg()]
@@ -1447,3 +1599,28 @@ async def test_injection_fails_open_when_custom_format_raises(caplog):
     with caplog.at_level(logging.WARNING):
         assert await _provide(mm, [_assistant_msg("prior"), _user_msg("ask")]) is None
     assert "skipping injection" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_init_agent_trigger_forwards_the_firing_events_request_to_the_extractor():
+    extractor = _make_extractor([ExtractionResult(content="fact")])
+    store = _store(
+        "s",
+        writable=True,
+        sinks={"add"},
+        extraction=ExtractionConfig(trigger=InvocationTrigger(), extractor=extractor),
+    )
+    mm = MemoryManager(stores=[store])
+    agent = _FakeAgent()
+    await mm.init_agent(agent)
+    request = _create_invocation_context({"turns": 1})
+    request._usage["turns_taken"] = 1
+
+    await _add_messages(agent, _user_msg("I prefer dark mode"))
+    await _invoke_all(agent, AfterInvocationEvent(agent=agent, invocation_context=request))
+    await mm.flush()
+
+    handed = extractor.extract.call_args.args[1].invocation_context
+    handed._record_usage({"inputTokens": 1, "outputTokens": 2, "totalTokens": 3})
+    assert _reached_limit(handed) is None
+    assert request.usage == {"turns_taken": 1, "inputTokens": 1, "outputTokens": 2, "totalTokens": 3}

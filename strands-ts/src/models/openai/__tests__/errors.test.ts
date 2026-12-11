@@ -10,6 +10,7 @@ describe('classifyOpenAIError', () => {
     'Input is too long for requested model',
     'input length and `max_tokens` exceed context limit',
     'too many total text bytes',
+    'prompt tokens (320666) exceed customer model maximum (278528) for model-id',
   ])('classifies overflow phrase %p as contextOverflow', (phrase) => {
     expect(classifyOpenAIError(new Error(phrase))).toBe('contextOverflow')
   })
@@ -30,5 +31,16 @@ describe('classifyOpenAIError', () => {
 
   it('returns undefined for unrelated errors', () => {
     expect(classifyOpenAIError(new Error('a totally unrelated failure'))).toBeUndefined()
+  })
+
+  it('handles numeric error codes without throwing', () => {
+    const err = Object.assign(new Error('some error'), { code: 400 })
+    expect(() => classifyOpenAIError(err as any)).not.toThrow()
+    expect(classifyOpenAIError(err as any)).toBeUndefined()
+  })
+
+  it('handles null error code without throwing', () => {
+    const err = Object.assign(new Error('some error'), { code: null })
+    expect(() => classifyOpenAIError(err as any)).not.toThrow()
   })
 })

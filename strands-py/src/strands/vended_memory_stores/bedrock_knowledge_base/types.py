@@ -79,15 +79,41 @@ class BedrockKnowledgeBaseConfig(TypedDict, total=False):
         agent_client: Pre-constructed agent client for ``IngestKnowledgeBaseDocuments`` calls. When
             omitted, a default boto3 client is constructed lazily on first write. To target a specific
             region/credentials/endpoint, build the client yourself and inject it here.
+        region_name: AWS region hint for the default ``bedrock-agent-runtime`` / ``bedrock-agent`` / ``s3``
+            clients constructed by the store. When omitted, ``None`` is passed and boto3 resolves the
+            region itself. Ignored for any client the caller injects explicitly
+            (``runtime_client`` / ``agent_client`` / ``s3.client``).
     """
 
     knowledge_base_id: Required[str]
+    knowledge_base_type: Literal["MANAGED", "VECTOR", "KENDRA", "SQL"]
     data_source_type: Literal["CUSTOM", "S3", "OTHER"]
     data_source_id: str
     s3: BedrockKnowledgeBaseS3Config
     scope_metadata_key: str
     runtime_client: AgentsforBedrockRuntimeClient
     agent_client: AgentsforBedrockClient
+    region_name: str
+
+
+class BedrockKnowledgeBaseAccessControlEntry(TypedDict):
+    """One document-level access control entry stamped on writes for ACL-aware data sources.
+
+    The fields mirror Bedrock's ``IngestKnowledgeBaseDocuments`` access control entry. They are
+    serialized to whatever the target data source requires -- as-is for ``CUSTOM`` (inline), and to
+    the capitalized ``.metadata.json`` sidecar keys for ``S3`` -- so callers write one shape
+    regardless of data source.
+
+    Attributes:
+        access: ``'ALLOW'`` or ``'DENY'``. Deny overrides allow.
+        name: The principal identifier. Bedrock matches users by email.
+        type: The principal type. ``'USER'`` is the only value Bedrock accepts today; kept open as a
+            string so a future principal type works without a code change. Validated server-side.
+    """
+
+    access: Literal["ALLOW", "DENY"]
+    name: str
+    type: str
 
 
 class BedrockKnowledgeBaseStoreConfig(MemoryStoreConfig, total=False):
@@ -99,11 +125,25 @@ class BedrockKnowledgeBaseStoreConfig(MemoryStoreConfig, total=False):
             writes. Not a store-identity field, so it never affects ``MemoryManager`` routing.
         filter: Explicit search filter, overriding the scope-derived one. Affects ``search`` only;
             writes always scope by ``scope``.
+        access_control_list: Document-level access control entries stamped on every write, required by
+            data sources that have ACL awareness enabled (a write to such a data source fails without
+            it). The same entries apply to ``CUSTOM`` (inline) and ``S3`` (sidecar) writes. Affects
+            writes only; ACL filtering at search time is supplied separately as retrieval
+            ``userContext``.
+        min_score: Floor a result must meet (``score >= min_score``). Use for similarity-scored
+            knowledge bases, where a higher score is a better match. Mutually exclusive with
+            ``max_score``. Omitted means no floor.
+        max_score: Ceiling a result must not exceed (``score <= max_score``). Use for distance-scored
+            knowledge bases, where a lower score is a better match. Mutually exclusive with
+            ``min_score``. Omitted means no ceiling.
     """
 
     config: Required[BedrockKnowledgeBaseConfig]
     scope: str
     filter: dict[str, Any]
+    access_control_list: list[BedrockKnowledgeBaseAccessControlEntry]
+    min_score: float
+    max_score: float
 
 
 @dataclass

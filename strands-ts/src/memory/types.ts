@@ -82,7 +82,7 @@ export interface MemoryStoreConfig {
    * The defaults run every 5 turns, and the extraction method depends on the store's write methods. A
    * store implementing `addMessages` uses server-side extraction: the manager hands it the raw messages
    * and the backend extracts them, with no model call. A store implementing only `add` uses a
-   * {@link ModelExtractor} for client-side extraction: it calls the agent's model to distill facts and
+   * {@link ModelExtractor} for client-side extraction: it calls `agent.auxModel` to distill facts and
    * stores each one via `add`.
    *
    * @defaultValue false
@@ -146,6 +146,13 @@ export interface MemoryStore extends MemoryStoreConfig {
    */
   addMessages?(messages: MessageData[], context?: AddMessagesContext): Promise<unknown>
   /**
+   * Perform async setup that must succeed before the agent runs.
+   *
+   * Called by the {@link MemoryManager} during `initAgent`. Stores that require remote resources
+   * (e.g. resolving a knowledge base type) implement this; the default is a no-op.
+   */
+  initialize?(): Promise<void>
+  /**
    * Returns store-specific tools to register with the agent, through a {@link MemoryManager}. Registers
    * tools alongside `search_memory` / `add_memory` tools if enabled on the {@link MemoryManager}.
    * Implement to expose backend-specific capabilities (e.g. a store-native query tool).
@@ -203,6 +210,7 @@ export interface MemoryAddToolConfig extends MemoryToolConfig {
    *   failure to the model if any store write fails.
    * - `false`: fire-and-forget — the tool returns `{ accepted }` once writes are dispatched (so a
    *   slow backend never blocks the agent loop); per-store failures are logged.
+   *   {@link MemoryManager.flush} waits for these writes at shutdown.
    */
   waitForWrites?: boolean
 }

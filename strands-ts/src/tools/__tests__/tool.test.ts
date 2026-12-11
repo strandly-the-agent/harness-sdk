@@ -276,7 +276,7 @@ describe('FunctionTool', () => {
           content: [
             expect.objectContaining({
               type: 'textBlock',
-              text: '<null>',
+              text: 'null',
             }),
           ],
         })
@@ -302,7 +302,7 @@ describe('FunctionTool', () => {
           content: [
             expect.objectContaining({
               type: 'textBlock',
-              text: '<undefined>',
+              text: 'null',
             }),
           ],
         })
@@ -621,6 +621,29 @@ describe('FunctionTool', () => {
 
         // Verify final result
         expect(result.status).toBe('success')
+      })
+
+      it('closes the callback generator when the stream is closed early', async () => {
+        let closed = false
+        const tool = new FunctionTool({
+          name: 'closableTool',
+          description: 'Streams until closed',
+          inputSchema: { type: 'object' },
+          callback: async function* (): AsyncGenerator<string, string, unknown> {
+            try {
+              yield 'first'
+              yield 'second'
+              return 'unreachable'
+            } finally {
+              closed = true
+            }
+          },
+        })
+        const stream = tool.stream(createMockContext({ name: 'closableTool', toolUseId: 'test-close', input: {} }))
+
+        expect((await stream.next()).value).toEqual({ type: 'toolStreamEvent', data: 'first' })
+        await stream.return(undefined as never)
+        expect(closed).toBe(true)
       })
     })
 
