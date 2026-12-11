@@ -171,6 +171,7 @@ describe('ContextManager shared by several agents', () => {
     expect(manager.archive).toBe(manager.archiveFor(second))
     expect(manager.archive).not.toBe(manager.archiveFor(first))
     expect(warnOnce).toHaveBeenCalledWith(expect.anything(), AMBIGUOUS_WARNING)
+    expect(warnOnce).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('use archiveFor(agent)'))
   })
 
   it('does not warn when only one agent has been initialized', async () => {

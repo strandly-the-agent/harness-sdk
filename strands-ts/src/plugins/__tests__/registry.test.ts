@@ -177,9 +177,9 @@ describe('PluginRegistry', () => {
 
         initAgent(_agent: LocalAgent): void {}
 
-        getTools(agent?: LocalAgent): Tool[] {
-          seen.push(agent!)
-          return [createRandomTool(`tool-${agent!.id}`)]
+        getTools(agent: LocalAgent): Tool[] {
+          seen.push(agent)
+          return [createRandomTool(`tool-${agent.id}`)]
         }
       }
 

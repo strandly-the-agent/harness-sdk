@@ -77,5 +77,5 @@ export interface Plugin {
    * @param agent - The agent the tools are being registered with
    * @returns Array of tools to register with the agent
    */
-  getTools?(agent?: LocalAgent): Tool[]
+  getTools?(agent: LocalAgent): Tool[]
 }

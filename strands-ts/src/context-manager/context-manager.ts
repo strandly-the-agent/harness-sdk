@@ -238,7 +238,7 @@ export class ContextManager implements Plugin {
    * The L1 archive instance, if archive is enabled and the agent has been initialized.
    *
    * Each agent initialized with this manager gets its own archive; this is the most recently
-   * initialized agent's.
+   * initialized agent's. Use {@link ContextManager.archiveFor} when the manager is shared.
    *
    * @returns The archive, or undefined if archive is disabled or initAgent has not run
    */
@@ -250,6 +250,8 @@ export class ContextManager implements Plugin {
   /**
    * Whether the archive is backed by durable storage that survives process restarts.
    * When true, archive data does not need to be embedded in session snapshots.
+   *
+   * Use {@link ContextManager.archiveIsDurableFor} when the manager is shared.
    *
    * @returns true if the most recently initialized agent's archive storage is not ephemeral
    */
@@ -279,7 +281,6 @@ export class ContextManager implements Plugin {
    *
    * @param agent - The agent whose archive to return
    * @returns The archive, or undefined when the archive is disabled or `initAgent` has not run for this agent
-   * @internal
    */
   archiveFor(agent: LocalAgent): Archive | undefined {
     return this._agentState.get(agent)?.archive
@@ -290,7 +291,6 @@ export class ContextManager implements Plugin {
    *
    * @param agent - The agent whose archive to check
    * @returns true when that agent's archive storage is not ephemeral
-   * @internal
    */
   archiveIsDurableFor(agent: LocalAgent): boolean {
     return this._agentState.get(agent)?.archiveIsDurable ?? false
@@ -328,7 +328,7 @@ export class ContextManager implements Plugin {
     warnOnce(
       logger,
       `property=<${property}> | this contextManager is shared by several agents, so it returns the most recently ` +
-        'initialized one | give each agent its own ContextManager, or pass ' +
+        `initialized one | use ${property}For(agent) to read a given agent's, give each agent its own ContextManager, or pass ` +
         "archive: { storage: storage.namespace('shared') } to put several agents on one archive"
     )
   }
