@@ -29,7 +29,7 @@ import type {
 } from '../types/messages.js'
 import type { JSONValue } from '../types/json.js'
 import type { Tool } from '../tools/tool.js'
-import type { Archive } from './archive.js'
+import { parseArchiveKey, type Archive } from './archive.js'
 import { flattenMessagesToContent } from './content-rendering.js'
 import { isOffloaded } from './placeholder.js'
 
@@ -56,7 +56,12 @@ const CONTEXT_LINES = 5
 const MAX_QUERY_CONTEXT_LINES = 20
 
 const retrievalInputSchema = z.object({
-  reference: z.string().describe('The <id> from the "[ref: <id>]" at the end of the offload placeholder.'),
+  reference: z
+    .string()
+    .optional()
+    .describe(
+      'The <id> from the "[ref: <id>]" at the end of the offload placeholder. Omit it only with query, to search all offloaded content.'
+    ),
   query: z
     .string()
     .optional()
@@ -109,12 +114,14 @@ export function createRetrievalTool(archive: Archive, maxResultTokens?: number):
       '<id> as the reference to access the original content.\n\n' +
       'Options:\n' +
       '  - query: a question, to get the sections that answer it. Prefer this when you do not ' +
-      'already know a string that appears in the content.\n' +
+      'already know a string that appears in the content. Without a reference, it searches all offloaded ' +
+      'content and lists the references that match.\n' +
       '  - pattern: regex/keyword to find matching lines with context\n' +
       '  - line_range: { start, end } to read a specific span\n' +
       '  - Without query/pattern/line_range: returns the full original content\n\n' +
       'Examples:\n' +
       '  { reference: "toolu_abc", query: "why did the checkout requests fail" }\n' +
+      '  { query: "which host ran out of database connections" }\n' +
       '  { reference: "toolu_abc", pattern: "error" }\n' +
       '  { reference: "toolu_abc", line_range: { start: 10, end: 25 } }\n' +
       '  { reference: "toolu_abc" }',
@@ -129,7 +136,6 @@ async function retrieve(
   input: z.infer<typeof retrievalInputSchema>,
   maxChars: number
 ): Promise<JSONValue> {
-  const reference = input.reference.trim()
   // Actionable rather than terminal: the content is there, the search arguments are what cannot apply.
   if (input.query && input.pattern) {
     throw new Error('pass either query or pattern, not both. Use query for a question, pattern for a literal string.')
@@ -138,6 +144,14 @@ async function retrieve(
     throw new Error(
       `context_lines is at most ${MAX_QUERY_CONTEXT_LINES} with query. Use pattern or line_range for wider context.`
     )
+  }
+
+  const reference = input.reference?.trim()
+  if (!reference) {
+    if (!input.query) throw new Error('pass a reference, or a query to search all offloaded content.')
+    if (input.line_range) throw new Error('line_range needs a reference. Pass the reference of the content to read.')
+    const budget = Math.min((input.max_tokens ?? DEFAULT_QUERY_TOKENS) * CHARS_PER_TOKEN, maxChars)
+    return searchArchive(archive, input.query, input.context_lines ?? CONTEXT_LINES, budget)
   }
 
   const entries = await resolveReference(archive, reference)
@@ -278,9 +292,22 @@ function searchByQuery(
 
   // Reserved against the widest header the body could end up under, so the header never overruns maxChars.
   const room = maxChars - header(1).length - String(ranked.length).length - 2
-  // Sized incrementally with an upper bound per line (widest gutter, one `---` per window), so fitting
-  // stays linear in the lines shown instead of re-formatting every prefix of the ranking.
-  const gutter = String(scope.end + 1).length + 5
+  const taken = fitWindows(lines, ranked, room)
+
+  // A single window wider than the whole budget is still returned, cut by render rather than dropped.
+  const shown = taken.length > 0 ? taken : [ranked[0]!]
+  const truncated = atCeiling ? 'output truncated at the size limit' : 'output truncated, raise max_tokens'
+  return render(header(shown.length), formatWindows(lines, shown), maxChars, truncated)
+}
+
+/** The 0-indexed inclusive bounds a query ranks within. */
+/**
+ * The leading windows of `ranked` whose formatted lines fit in `room` characters. Sized incrementally with
+ * an upper bound per line (widest gutter, one `---` per window), so fitting stays linear in the lines shown
+ * instead of re-formatting every prefix of the ranking.
+ */
+function fitWindows(lines: string[], ranked: LineWindow[], room: number): LineWindow[] {
+  const gutter = String(lines.length).length + 5
   const covered = new Uint8Array(lines.length)
   const taken: LineWindow[] = []
   let used = 0
@@ -294,14 +321,58 @@ function searchByQuery(
     used += added
     taken.push(window)
   }
-
-  // A single window wider than the whole budget is still returned, cut by render rather than dropped.
-  const shown = taken.length > 0 ? taken : [ranked[0]!]
-  const truncated = atCeiling ? 'output truncated at the size limit' : 'output truncated, raise max_tokens'
-  return render(header(shown.length), formatWindows(lines, shown), maxChars, truncated)
+  return taken
 }
 
-/** The 0-indexed inclusive bounds a query ranks within. */
+/** References shown at most for a query without a reference; the header lists how many matched. */
+const MAX_SEARCH_REFERENCES = 5
+
+/**
+ * Answers `query` across the whole archive: the storage's search strategy picks and orders the references,
+ * and each one shows its own best sections within what is left of `maxChars`. A strategy ranks whole
+ * entries, so the lines shown are still found by the local scan.
+ */
+async function searchArchive(archive: Archive, query: string, contextLines: number, maxChars: number): Promise<string> {
+  const label = query.replace(/[\n\r/\]]/g, ' ').slice(0, 50)
+  const ids: string[] = []
+  for (const result of await archive.search(query)) {
+    const id = parseArchiveKey(result.key)?.id
+    if (id !== undefined && !ids.includes(id)) ids.push(id)
+  }
+
+  const header = (shown: number): string => {
+    const more = ids.length > shown ? ` (top ${shown} of ${ids.length})` : ''
+    return `[references matching '${label}'${more}, best first — pass one as reference to search it alone]`
+  }
+  // Reserved for the widest header and a title line per reference still to come, so later references are
+  // listed even when an earlier one could fill the budget on its own.
+  const titleRoom = 80
+  let room = maxChars - header(0).length - 2 - MAX_SEARCH_REFERENCES * titleRoom
+  const blocks: string[] = []
+  for (const id of ids) {
+    if (blocks.length === MAX_SEARCH_REFERENCES) break
+    const entries = await resolveReference(archive, id)
+    const text = entries.some(isOffloaded) ? null : joinText(entries.map(entryText))
+    if (!text) continue
+    const lines = text.split('\n')
+    const ranked = rankSections(lines, query, { start: 0, end: lines.length - 1 }, contextLines)
+    const taken = fitWindows(lines, ranked, room)
+    const body = taken.length > 0 ? `\n${formatWindows(lines, taken)}` : ''
+    room -= body.length
+    blocks.push(
+      `[ref: ${id}] showing ${taken.length} of ${ranked.length} relevant section${ranked.length === 1 ? '' : 's'}${body}`
+    )
+  }
+  if (blocks.length === 0) return `No offloaded content matches query '${label}'.`
+
+  return render(
+    header(blocks.length),
+    blocks.join('\n\n'),
+    maxChars,
+    'output truncated, pass a reference to search one entry'
+  )
+}
+
 function resolveScope(
   totalLines: number,
   lineRange: { start: number; end: number } | undefined

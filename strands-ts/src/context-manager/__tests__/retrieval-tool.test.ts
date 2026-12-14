@@ -5,6 +5,7 @@ import { InMemoryStorage } from '../../storage/in-memory-storage.js'
 import { ImageBlock } from '../../types/media.js'
 import { JsonBlock, Message, TextBlock, ToolResultBlock } from '../../types/messages.js'
 import type { JSONValue } from '../../types/json.js'
+import type { SearchStrategy } from '../../storage/search/types.js'
 import { collectGenerator } from '../../__fixtures__/model-test-helpers.js'
 import { createMockContext } from '../../__fixtures__/tool-helpers.js'
 
@@ -647,6 +648,98 @@ describe('retrieval tool', () => {
 
       await expect(invoke(retrievalTool, { reference: ref, query: 'anything' })).rejects.toThrow(
         'cannot search non-text content'
+      )
+    })
+  })
+  describe('a query without a reference', () => {
+    function toolResult(toolUseId: string, text: string): Message {
+      const block = new ToolResultBlock({ toolUseId, status: 'success', content: [new TextBlock(text)] })
+      return new Message({ role: 'user', content: [block], trackingId: toolUseId })
+    }
+
+    async function archiveWith(storage: InMemoryStorage): Promise<Archive> {
+      const archive = new Archive(storage, 'test-session', 'test-agent')
+      const filler = Array.from({ length: 40 }, (_, index) => `row ${index}: nothing of note`)
+      await archive.storeMessage(
+        toolResult('tool-a', [...filler, 'db-replica-04 connection pool exhausted'].join('\n'))
+      )
+      await archive.storeMessage(toolResult('tool-b', 'deploy finished, all checks green'))
+      await archive.storeMessage(
+        toolResult('tool-c', [...filler, 'note: the pool sizes were raised last week'].join('\n'))
+      )
+      return archive
+    }
+
+    it('searches every offloaded entry and names the references that match', async () => {
+      const archive = await archiveWith(new InMemoryStorage())
+
+      const result = (await invoke(createRetrievalTool(archive), { query: 'connection pool exhausted' })) as string
+
+      expect(result).toMatch(/^\[references matching 'connection pool exhausted', best first/)
+      expect(result.indexOf('[ref: tool-a]')).toBeLessThan(result.indexOf('[ref: tool-c]'))
+      expect(result).toContain('41| db-replica-04 connection pool exhausted')
+      expect(result).not.toContain('tool-b')
+    })
+
+    it('orders the references the way the configured search strategy ranks them', async () => {
+      const prefix = 'context/test-session/scopes/agent/test-agent/'
+      const keys: string[] = []
+      const strategy: SearchStrategy = {
+        search: async (storage) => {
+          keys.push(...(await storage.list('')))
+          return [
+            { key: `${prefix}tool-b_0`, score: 0.9 },
+            { key: `${prefix}tool-a_0`, score: 0.5 },
+          ]
+        },
+      }
+      const archive = await archiveWith(new InMemoryStorage({ searchStrategy: strategy }))
+
+      const result = (await invoke(createRetrievalTool(archive), { query: 'connection pool exhausted' })) as string
+
+      expect(keys).toStrictEqual([`${prefix}tool-a_0`, `${prefix}tool-b_0`, `${prefix}tool-c_0`])
+      expect(result.indexOf('[ref: tool-b] showing 0 of 0')).toBeLessThan(
+        result.indexOf('[ref: tool-a] showing 1 of 1')
+      )
+      expect(result).not.toContain('tool-c')
+    })
+
+    it('falls back to a keyword scan when the search strategy fails', async () => {
+      const strategy: SearchStrategy = {
+        search: async () => {
+          throw new Error('ThrottlingException')
+        },
+      }
+      const archive = await archiveWith(new InMemoryStorage({ searchStrategy: strategy }))
+
+      const result = (await invoke(createRetrievalTool(archive), { query: 'connection pool exhausted' })) as string
+
+      expect(result).toContain('[ref: tool-a]')
+    })
+
+    it('says so when nothing matches', async () => {
+      const archive = await archiveWith(new InMemoryStorage())
+
+      const result = await invoke(createRetrievalTool(archive), { query: 'kubernetes certificate' })
+
+      expect(result).toBe("No offloaded content matches query 'kubernetes certificate'.")
+    })
+
+    it('stays within max_tokens across references', async () => {
+      const archive = await archiveWith(new InMemoryStorage())
+
+      const result = (await invoke(createRetrievalTool(archive), { query: 'row note pool', max_tokens: 100 })) as string
+
+      expect(result.length).toBeLessThanOrEqual(400)
+    })
+
+    it('requires a reference for anything but a query', async () => {
+      const archive = await archiveWith(new InMemoryStorage())
+      const retrievalTool = createRetrievalTool(archive)
+
+      await expect(invoke(retrievalTool, { pattern: 'pool' })).rejects.toThrow('pass a reference, or a query')
+      await expect(invoke(retrievalTool, { query: 'pool', line_range: { start: 1, end: 2 } })).rejects.toThrow(
+        'line_range needs a reference'
       )
     })
   })
