@@ -553,3 +553,31 @@ class TestCallerScopedRoot:
         await archive.clear_session()
 
         assert await storage.list("") == ["team/tool-1_0"]
+
+
+class TestTextFraming:
+    """Entries the TypeScript SDK stores as raw text under ``<id>_<index>.txt``."""
+
+    @pytest.fixture
+    def storage(self):
+        return InMemoryStorage()
+
+    @pytest.fixture
+    def text_archive(self, storage):
+        return Archive(storage, "s", "a")
+
+    @pytest.mark.asyncio
+    async def test_reads_lists_and_deletes_a_text_framed_entry(self, storage, text_archive):
+        await text_archive._storage.write("tool-1_0.txt", b"line one\nline two")
+        await text_archive.store("tool-1", 1, json.dumps({"json": {"rows": [1]}}).encode("utf-8"))
+
+        assert await text_archive.list() == ["tool-1_0", "tool-1_1"]
+        assert await text_archive.keys_of("tool-1") == ["tool-1_0", "tool-1_1"]
+        assert await text_archive.retrieve("tool-1_0") == {"text": "line one\nline two"}
+        assert await text_archive.take_snapshot() == {
+            "tool-1_0": {"text": "line one\nline two"},
+            "tool-1_1": {"json": {"rows": [1]}},
+        }
+
+        await text_archive.delete("tool-1_0")
+        assert await text_archive.list() == ["tool-1_1"]

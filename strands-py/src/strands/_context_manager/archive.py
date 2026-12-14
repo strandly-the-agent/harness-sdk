@@ -40,8 +40,17 @@ def _encode(value: object) -> bytes:
     return json.dumps(value, cls=_BytesEncoder).encode("utf-8")
 
 
-def _decode(data: bytes) -> object:
-    return json.loads(data.decode("utf-8"))
+# The TypeScript SDK stores a text block as its own bytes under ``<id>_<index>.txt``; read it as ``{"text": ...}``.
+_TEXT_SUFFIX = ".txt"
+
+
+def _decode(data: bytes, key: str = "") -> object:
+    content = data.decode("utf-8")
+    return {"text": content} if key.endswith(_TEXT_SUFFIX) else json.loads(content)
+
+
+def _strip_text_suffix(key: str) -> str:
+    return key[: -len(_TEXT_SUFFIX)] if key.endswith(_TEXT_SUFFIX) else key
 
 
 def _parse_archive_key(key: str) -> tuple[str, int] | None:
@@ -191,14 +200,18 @@ class Archive:
 
     async def retrieve(self, reference: str) -> object | None:
         """Retrieve an archived block by reference. Returns None if not found."""
-        data = await self._storage.read(reference)
-        if data is None:
-            return None
-        return _decode(data)
+        for key in (f"{reference}{_TEXT_SUFFIX}", reference):
+            data = await self._storage.read(key)
+            if data is not None:
+                return _decode(data, key)
+        return None
 
     async def list(self, prefix: str = "") -> builtins.list[str]:
-        """List archived reference keys, optionally only those starting with ``prefix``."""
-        return await self._storage.list(prefix)
+        """List archived reference keys, optionally only those starting with ``prefix``.
+
+        The ``.txt`` suffix a text entry is stored under is not part of its reference, so it is stripped.
+        """
+        return builtins.list(dict.fromkeys(_strip_text_suffix(key) for key in await self._storage.list(prefix)))
 
     async def keys_of(self, reference_id: str) -> builtins.list[str]:
         """The keys stored under ``reference_id``, in index order.
@@ -210,7 +223,8 @@ class Archive:
         return [key for key, _ in sorted(matching, key=lambda entry: entry[1])]
 
     async def delete(self, reference: str) -> None:
-        """Delete an archived entry."""
+        """Delete an archived entry, whichever framing it was stored with."""
+        await self._storage.delete(f"{reference}{_TEXT_SUFFIX}")
         await self._storage.delete(reference)
         logger.debug("reference=<%s> | deleted archive entry", reference)
 
@@ -220,12 +234,11 @@ class Archive:
         Returns:
             Map of reference keys to their deserialized JSON values.
         """
-        keys = await self.list()
         entries: dict[str, Any] = {}
-        for key in keys:
-            data = await self._storage.read(key)
+        for key in await self.list():
+            data = await self.retrieve(key)
             if data is not None:
-                entries[key] = _decode(data)
+                entries[key] = data
         return entries
 
     async def load_snapshot(self, entries: dict[str, Any]) -> None:
@@ -239,7 +252,7 @@ class Archive:
 
     async def clear(self) -> None:
         """Delete all entries in this agent's archive namespace."""
-        keys = await self.list()
+        keys = await self._storage.list("")
         for key in keys:
             await self._storage.delete(key)
 
