@@ -138,7 +138,7 @@ describe('ContextManager shared by several agents', () => {
     expect(placeholdersIn([message]).map(({ method, ref }) => ({ method, ref }))).toStrictEqual([
       { method: 'truncate', ref: 'tool-1' },
     ])
-    expect(await firstStorage.list('')).toStrictEqual(['context/test-ses/scopes/agent/a1/tool-1_0'])
+    expect(await firstStorage.list('')).toStrictEqual(['context/test-ses/scopes/agent/a1/tool-1_0.txt'])
     expect(await secondStorage.list('')).toStrictEqual([])
   })
 

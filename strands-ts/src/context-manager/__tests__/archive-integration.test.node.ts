@@ -68,8 +68,8 @@ describe('guardrail redaction of archived content', () => {
     const key = `${message.trackingId}_0`
     if (durable) {
       expect(data.archive.location).toBe('external')
-      const entry = (await filesUnder(archiveRoot)).find((path) => path.endsWith(key))!
-      expect(await readJson(entry)).toStrictEqual({ text: 'REDACTED' })
+      const entry = (await filesUnder(archiveRoot)).find((path) => path.endsWith(`${key}.txt`))!
+      expect(await readFile(entry, 'utf8')).toBe('REDACTED')
     } else {
       expect(data.archive.entries[key]).toStrictEqual({ text: 'REDACTED' })
     }
@@ -112,7 +112,7 @@ describe('guardrail redaction of archived content', () => {
       expect(await readFile(path, 'utf8'), path).not.toContain(toolOutput)
     }
 
-    const entry = (await filesUnder(root)).find((path) => path.endsWith('tu-1_0'))!
-    expect(await readJson(entry)).toStrictEqual({ text: 'REDACTED' })
+    const entry = (await filesUnder(root)).find((path) => path.endsWith('tu-1_0.txt'))!
+    expect(await readFile(entry, 'utf8')).toBe('REDACTED')
   })
 })

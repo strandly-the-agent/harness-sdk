@@ -664,9 +664,7 @@ describe('retrieval tool', () => {
         toolResult('tool-a', [...filler, 'db-replica-04 connection pool exhausted'].join('\n'))
       )
       await archive.storeMessage(toolResult('tool-b', 'deploy finished, all checks green'))
-      await archive.storeMessage(
-        toolResult('tool-c', [...filler, 'note: the pool sizes were raised last week'].join('\n'))
-      )
+      await archive.storeMessage(toolResult('tool-c', [...filler, 'pool sizes were raised last week'].join('\n')))
       return archive
     }
 
@@ -678,7 +676,22 @@ describe('retrieval tool', () => {
       expect(result).toMatch(/^\[references matching 'connection pool exhausted', best first/)
       expect(result.indexOf('[ref: tool-a]')).toBeLessThan(result.indexOf('[ref: tool-c]'))
       expect(result).toContain('41| db-replica-04 connection pool exhausted')
+      expect(result).toContain('41| pool sizes were raised last week')
       expect(result).not.toContain('tool-b')
+    })
+
+    it('matches a word at the start of a line, which the stored bytes keep as its own line', async () => {
+      const storage = new InMemoryStorage()
+      const archive = new Archive(storage, 'test-session', 'test-agent')
+      await archive.storeMessage(toolResult('tool-answer', 'header\nconnection pool exhausted on db-04'))
+      await archive.storeMessage(toolResult('tool-distractor', 'all good, the connection pool is healthy'))
+
+      const results = await archive.search('connection pool exhausted')
+
+      expect(results.map(({ key, score }) => [key, score])).toStrictEqual([
+        ['tool-answer_0', 3],
+        ['tool-distractor_0', 2],
+      ])
     })
 
     it('orders the references the way the configured search strategy ranks them', async () => {
@@ -688,8 +701,8 @@ describe('retrieval tool', () => {
         search: async (storage) => {
           keys.push(...(await storage.list('')))
           return [
-            { key: `${prefix}tool-b_0`, score: 0.9 },
-            { key: `${prefix}tool-a_0`, score: 0.5 },
+            { key: `${prefix}tool-b_0.txt`, score: 0.9 },
+            { key: `${prefix}tool-a_0.txt`, score: 0.5 },
           ]
         },
       }
@@ -697,7 +710,7 @@ describe('retrieval tool', () => {
 
       const result = (await invoke(createRetrievalTool(archive), { query: 'connection pool exhausted' })) as string
 
-      expect(keys).toStrictEqual([`${prefix}tool-a_0`, `${prefix}tool-b_0`, `${prefix}tool-c_0`])
+      expect(keys).toStrictEqual([`${prefix}tool-a_0.txt`, `${prefix}tool-b_0.txt`, `${prefix}tool-c_0.txt`])
       expect(result.indexOf('[ref: tool-b] showing 0 of 0')).toBeLessThan(
         result.indexOf('[ref: tool-a] showing 1 of 1')
       )

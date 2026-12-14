@@ -319,14 +319,18 @@ export class Archive {
    * A storage without `search`, or whose strategy fails, is scanned by keyword instead.
    */
   async search(query: string): Promise<StorageSearchResult[]> {
+    const strip = (results: StorageSearchResult[]): StorageSearchResult[] =>
+      results.map((result) =>
+        result.key.endsWith(TEXT_SUFFIX) ? { ...result, key: result.key.slice(0, -TEXT_SUFFIX.length) } : result
+      )
     if (this._storage.search) {
       try {
-        return await this._storage.search(query)
+        return strip(await this._storage.search(query))
       } catch (error) {
         logger.warn(`error=<${error}> | archive search failed, falling back to a keyword scan`)
       }
     }
-    return KeywordSearchStrategy.search(this._storage, query)
+    return strip(await KeywordSearchStrategy.search(this._storage, query))
   }
 
   /**
