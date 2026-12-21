@@ -613,6 +613,40 @@ Rust-native differences that the design calls for (string slicing by `char`, `Re
 - Reason: No Rust release wrote `stash`, and new snapshots from either SDK write `archive`
 - Wire impact: A snapshot written before the TS rename restores without its inline archive entries in Rust
 
+### No conversation managers
+
+- Difference:
+  - There is no `conversation_manager` parameter and no `ConversationManager` trait or manager types;
+    `context_manager` is the whole context-management API. TS still takes a `conversationManager` and ships
+    `SlidingWindowConversationManager`, `SummarizingConversationManager` and `NullConversationManager`, deprecated.
+  - With `context_manager` unset the agent resolves a fallback `ContextManager` that runs only when the model reports a
+    context overflow: it truncates tool results, then drops the oldest messages. TS runs a 40-message sliding window on
+    every turn. A stateful model and `ContextManagerStrategy::Disabled` leave history alone
+- Reason: The crate is a developer preview, so a removal lands in a `0.MINOR.0` release instead of a deprecation cycle
+  ([#7174](https://github.com/strands-agents/harness-sdk/pull/7174)). Summarization is the `Offload::summarize`
+  strategy, and a null manager is `Disabled`
+- Wire impact: Breaking: an unconfigured agent keeps its full history until the model rejects it, so it sends more
+  messages per turn and stores more in a session than TS. The fallback marks no turn opener, so no stored message
+  carries `metadata.custom.turn_opener`, and it keeps no archive, so it adds no retrieval tool. Configure an `Offload`
+  strategy for a history bounded before the limit
+
+### Token count failure during reduction
+
+- Difference: A token count the provider cannot give logs a warning and reduction continues: the pass runs on a zero
+  count, and a removal marker's token figure falls back to the character estimate. TS throws out of the
+  `BeforeModelCall` hook and fails the turn
+- Reason: Every agent recovers overflows through the context manager, so a counting outage would otherwise turn a
+  recoverable overflow into a failed turn
+- Wire impact: None: a turn TS fails proceeds instead, with an approximate marker count
+
+### Stateful model rejection text
+
+- Difference: `context_manager` with a stateful model fails with `contextManager cannot be used with a stateful model.
+  The model manages conversation state server-side.`; TS names both settings (`contextManager and conversationManager
+  cannot be used ..`)
+- Reason: There is no `conversation_manager` to name
+- Wire impact: None: error text only
+
 ## Storage and sessions
 
 ### Namespaced storage
