@@ -10,7 +10,7 @@ use crate::error::ContextWindowOverflowError;
 use crate::models::streaming::Usage;
 use crate::models::{BaseModelConfig, CountTokensOptions, Model, ModelInfo};
 use crate::testing::{MockModel, MockTurn};
-use crate::types::{ContentBlock, Message};
+use crate::types::{ContentBlock, Message, Role};
 
 fn model() -> MockModel {
     MockModel::new().with_turn("hi")
@@ -117,10 +117,17 @@ async fn the_fallback_truncates_and_retries_on_an_overflow_the_model_reports() {
 
     agent.invoke("next").await.unwrap();
 
-    let texts = all_texts(agent.messages());
-    assert!(!texts.contains(&"assistant reply number 1, long enough to count".to_owned()));
-    assert_eq!(texts.last().unwrap(), "hi");
-    assert_eq!(agent.messages().len(), 10);
+    // The oldest 20% after message 0 go, and their marker folds into the next assistant message.
+    let marker = "[... earlier messages elided, ~23 tokens ...]";
+    let mut expected: Vec<(Role, Vec<String>)> = long_exchange()
+        .iter()
+        .map(|message| (message.role, vec![message.text()]))
+        .collect();
+    expected.drain(1..3);
+    expected[1].1.push(marker.to_owned());
+    expected.push((Role::User, vec!["next".to_owned()]));
+    expected.push((Role::Assistant, vec!["hi".to_owned()]));
+    assert_eq!(block_texts(agent.messages()), expected);
 }
 
 /// A single tool result larger than the window cannot be reduced by removing messages, so the
@@ -128,10 +135,17 @@ async fn the_fallback_truncates_and_retries_on_an_overflow_the_model_reports() {
 /// (<https://github.com/strands-agents/harness-sdk/pull/7174>).
 #[tokio::test]
 async fn the_fallback_truncates_an_oversized_tool_result_on_an_overflow() {
-    let model = tight_window(MockModel::from_turns([
+    let model = MockModel::from_turns([
         MockTurn::error(|| ContextWindowOverflowError::new("too long").into()),
         MockTurn::text("hi"),
-    ]));
+    ]);
+    // Room for the truncated preview, so the result survives truncated rather than being elided.
+    model
+        .update_config(BaseModelConfig {
+            context_window_limit: Some(3_000),
+            ..BaseModelConfig::default()
+        })
+        .unwrap();
     let oversized = "x".repeat(40_000);
     let mut agent = Agent::builder()
         .model(model)
@@ -146,10 +160,55 @@ async fn the_fallback_truncates_an_oversized_tool_result_on_an_overflow() {
 
     agent.invoke("next").await.unwrap();
 
-    let result = all_texts(agent.messages()).concat();
-    assert!(
-        result.len() < oversized.len(),
-        "the tool result was left at its full size"
+    let result = agent
+        .messages()
+        .iter()
+        .flat_map(|message| &message.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult(result) if result.tool_use_id == "t1" => Some(result.content.clone()),
+            _ => None,
+        })
+        .expect("the tool result was removed instead of truncated");
+    let [crate::types::ToolResultContent::Text(text)] = result.as_slice() else {
+        panic!("unexpected tool result content: {result:?}");
+    };
+    assert!(text.text.starts_with("[Truncated:"), "{}", text.text);
+    assert!(text.text.len() < oversized.len());
+}
+
+#[tokio::test]
+async fn a_manager_passed_as_a_plugin_replaces_the_fallback() {
+    let manager = ContextManager::new(noop_config()).unwrap();
+    let mut agent = Agent::builder()
+        .model(model())
+        .plugins([manager])
+        .printer(false)
+        .build()
+        .unwrap();
+
+    agent.invoke("hi").await.unwrap();
+
+    assert!(agent.context_manager().is_none());
+    let names = agent.plugins.names();
+    assert_eq!(names.iter().filter(|name| *name == CONTEXT_MANAGER_NAME).count(), 1);
+}
+
+#[tokio::test]
+async fn a_configured_manager_and_a_manager_plugin_still_conflict() {
+    let manager = ContextManager::new(noop_config()).unwrap();
+    let mut agent = Agent::builder()
+        .model(model())
+        .context_manager(ContextManagerStrategy::Auto)
+        .plugins([manager])
+        .printer(false)
+        .build()
+        .unwrap();
+
+    let error = agent.initialize().await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "plugin_name=<strands:context-manager> | plugin already registered"
     );
 }
 
@@ -160,8 +219,21 @@ fn shape_of(messages: &[Message]) -> Vec<(crate::types::Role, Vec<ContentBlock>)
         .collect()
 }
 
-fn all_texts(messages: &[Message]) -> Vec<String> {
-    messages.iter().map(Message::text).collect()
+fn block_texts(messages: &[Message]) -> Vec<(Role, Vec<String>)> {
+    messages
+        .iter()
+        .map(|message| {
+            let texts = message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            (message.role, texts)
+        })
+        .collect()
 }
 
 #[test]

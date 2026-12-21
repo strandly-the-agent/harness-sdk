@@ -1942,7 +1942,7 @@ async fn emergency_truncate_truncates_when_the_messages_alone_fill_the_window() 
 }
 
 #[tokio::test]
-async fn drop_all_repairs_alternation_when_a_pass_fails_after_removing_an_earlier_run() {
+async fn drop_all_completes_when_a_removal_count_fails() {
     let (u0, a0, u1) = (user(&large()), assistant("short-0"), user(&large()));
     let (a1, u2, a2, u3) = (
         assistant("short-1"),
@@ -1961,15 +1961,16 @@ async fn drop_all_repairs_alternation_when_a_pass_fails_after_removing_an_earlie
     let strategy = drop_strategy(OffloadTarget::All).when(threshold(2500)).unwrap();
 
     let mut context = ContextState::new(&mut agent, 0.5);
-    assert!(strategy.apply(&mut context).await.is_err());
+    assert!(strategy.apply(&mut context).await.unwrap());
 
-    // u2 was removed and its marker folded into a1 before u1's count failed, leaving a1 and a2
-    // adjacent; the repair merges them.
-    let roles: Vec<Role> = agent.messages().iter().map(|message| message.role).collect();
+    // The failed count falls back to the estimate, so u1 is dropped like u2 and both markers fold
+    // into the assistant messages around them.
     assert_eq!(
-        roles,
-        [Role::User, Role::Assistant, Role::User, Role::Assistant, Role::User]
+        agent.messages()[1].text(),
+        "short-0[Dropped: earlier messages, ~2,525 tokens]short-1[Dropped: earlier messages, ~2,525 tokens]short-2"
     );
+    let roles: Vec<Role> = agent.messages().iter().map(|message| message.role).collect();
+    assert_eq!(roles, [Role::User, Role::Assistant, Role::User]);
 }
 
 #[tokio::test]

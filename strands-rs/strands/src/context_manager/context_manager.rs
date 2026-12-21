@@ -327,6 +327,11 @@ impl ContextManager {
         Ok(manager)
     }
 
+    /// Whether this is the manager an agent resolves when `context_manager` is unset.
+    pub(crate) fn is_fallback(&self) -> bool {
+        self.is_fallback
+    }
+
     /// The `agentic` preset's manager: tool results truncated over 8,000 tokens and
     /// summarization only on overflow.
     fn agentic() -> Result<Self> {
@@ -565,8 +570,9 @@ fn check_one_tool_loading_strategy(strategies: &[Arc<dyn ContextStrategy>]) -> R
 }
 
 impl crate::Agent {
-    /// The resolved context manager, when `AgentConfig::context_manager` set a preset, a
-    /// configuration or an instance. Experimental, like the
+    /// The resolved context manager: the one `AgentConfig::context_manager` set, or, when it is
+    /// unset, the fallback that only truncates on an overflow the model reports. `None` for
+    /// `Disabled`, a stateful model, or a manager passed through `plugins`. Experimental, like the
     /// [`context_manager`](crate::context_manager) module: it may change in a minor
     /// release.
     #[must_use]
