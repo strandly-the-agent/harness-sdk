@@ -139,25 +139,11 @@ static BOUND_NOT_LISTENING: LazyLock<TcpSocket> = LazyLock::new(|| {
     socket
 });
 
+/// An address that refuses connections: bound without `SO_REUSEADDR` and never listened on,
+/// so no other socket can take its port.
 pub(crate) fn refusing_address() -> SocketAddr {
     BOUND_NOT_LISTENING.local_addr().unwrap()
 }
 
-mod tests {
-    use std::io::ErrorKind;
-    use std::net::{TcpListener, TcpStream};
-
-    use super::refusing_address;
-
-    #[test]
-    fn should_refuse_connections_when_a_client_connects_to_the_refusing_address() {
-        let error = TcpStream::connect(refusing_address()).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
-    }
-
-    #[test]
-    fn should_fail_to_bind_when_a_server_takes_the_refusing_address() {
-        let error = TcpListener::bind(refusing_address()).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::AddrInUse);
-    }
-}
+#[cfg(test)]
+mod tests;
