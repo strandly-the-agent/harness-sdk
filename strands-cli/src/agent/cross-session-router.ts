@@ -1,5 +1,5 @@
 import { CrossSessionMessaging } from './cross-session-messaging.js'
-import type { AgentMessaging, PeerEndpointInfo, PeerMessage, PeerMessageRouter } from './messaging.js'
+import type { AgentMessaging, PeerDelivery, PeerEndpointInfo, PeerMessage, PeerMessageRouter } from './messaging.js'
 
 export class CrossSessionRouter implements PeerMessageRouter {
   private _transport: CrossSessionMessaging | undefined
@@ -43,7 +43,7 @@ export class CrossSessionRouter implements PeerMessageRouter {
     return this._enabled && this._transport ? this._transport.list(senderId) : this._messaging.list(senderId)
   }
 
-  async send(senderId: string, to: string, body: string): Promise<string> {
+  async send(senderId: string, to: string, body: string): Promise<string | PeerDelivery> {
     await this._pending
     this._requireOpen()
     if (this._enabled && this._transport) return this._transport.send(senderId, to, body)

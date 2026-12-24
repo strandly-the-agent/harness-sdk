@@ -1,9 +1,21 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { randomUUID, createHash } from 'node:crypto'
-import { chmod, lstat, mkdtemp, readFile, readdir, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import {
+  chmod,
+  lstat,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { URL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CrossSessionMessaging } from '../../src/agent/cross-session-messaging.js'
@@ -73,9 +85,7 @@ async function pair(inbound: 'accept' | 'hold' | 'refuse' = 'accept') {
 }
 
 function pathFor(id: string) {
-  return process.platform === 'win32'
-    ? `\\\\.\\pipe\\strands-peers-${createHash('sha256').update(directory).digest('hex').slice(0, 16)}-${id}`
-    : join(directory, `${id}.sock`)
+  return join(directory, `${id}.sock`)
 }
 
 async function socketPaths() {
@@ -112,13 +122,21 @@ async function fakePeer(reply: (socket: Socket) => void) {
   })
   servers.push(server)
   await new Promise<void>((done) => server.listen(pathFor(id), done))
-  if (process.platform !== 'win32') await chmod(pathFor(id), 0o600)
+  await chmod(pathFor(id), 0o600)
   const registry = join(directory, `${id}.json`)
   await writeFile(registry, JSON.stringify({ version: 1, id }), { mode: 0o600 })
   return { id, registry, path: pathFor(id) }
 }
 
-describe('CrossSessionMessaging', () => {
+describe.runIf(process.platform === 'win32')('CrossSessionMessaging on Windows', () => {
+  it('refuses to start until named-pipe access control is verified', async () => {
+    await expect(CrossSessionMessaging.start({ messaging: new AgentMessaging(), directory })).rejects.toThrow(
+      'not available on Windows'
+    )
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('CrossSessionMessaging', () => {
   it('discovers local and remote endpoints without colliding IDs and routes replies', async () => {
     const { first, alice, bob, left, right, bobId } = await pair()
     const neighbor = endpoint(first, 'neighbor', 'Local')
@@ -135,7 +153,7 @@ describe('CrossSessionMessaging', () => {
     expect(neighbor.messages[0]?.from.id).toBe(alice.peer.id)
   })
 
-  it('communicates with a separate process and retains its stale files after an abrupt exit', async () => {
+  it('communicates with a separate process and prunes its stale files after an abrupt exit', async () => {
     const messaging = new AgentMessaging()
     const local = endpoint(messaging, 'parent', 'Parent')
     const router = await start(messaging)
@@ -179,10 +197,41 @@ describe('CrossSessionMessaging', () => {
     const exited = new Promise<void>((done) => child.once('exit', () => done()))
     child.kill()
     await exited
-    const stale = await readdir(directory)
+    const childId = remote.id.split(':')[1]!
+    expect((await readdir(directory)).filter((name) => name.startsWith(childId))).toHaveLength(2)
     expect(await router.list('parent')).toEqual([])
-    expect(await readdir(directory)).toEqual(stale)
+    expect((await readdir(directory)).filter((name) => name.startsWith(childId))).toEqual([])
     await expect(router.send('parent', remote.id, 'gone')).rejects.toThrow('Could not send')
+  })
+
+  it('removes orphaned bind directories once they are old enough', async () => {
+    const messaging = new AgentMessaging()
+    endpoint(messaging, 'sender')
+    const router = await start(messaging)
+    const orphan = await mkdtemp(join(directory, '.b-'))
+    await writeFile(join(orphan, 's'), '')
+    const fresh = await mkdtemp(join(directory, '.b-'))
+    const old = new Date(Date.now() - 120_000)
+    await utimes(orphan, old, old)
+    await router.list('sender')
+    expect((await readdir(directory)).filter((name) => name.startsWith('.b-'))).toEqual([basename(fresh)])
+  })
+
+  it('rejects senders without a registered session', async () => {
+    const messaging = new AgentMessaging()
+    const target = endpoint(messaging, 'target')
+    await start(messaging)
+    const reply = await exchange(
+      (await socketPaths())[0]!,
+      JSON.stringify({
+        version: 1,
+        op: 'send',
+        to: 'target',
+        message: { from: { id: `peer:${randomUUID()}:sender`, name: 'Spoofed' }, body: 'hello' },
+      }) + '\n'
+    )
+    expect(reply).toEqual({ version: 1, ok: false, error: 'Unknown peer sender session.' })
+    expect(target.messages).toEqual([])
   })
 
   it('encodes arbitrary endpoint IDs without treating them as file paths', async () => {
@@ -238,7 +287,7 @@ describe('CrossSessionMessaging', () => {
   it('holds FIFO, awaits delivery, and keeps in-process traffic independent', async () => {
     const { second, alice, bob, left, right, bobId } = await pair('hold')
     const local = endpoint(second, 'local')
-    await left.send(alice.peer.id, bobId, 'one')
+    await expect(left.send(alice.peer.id, bobId, 'one')).resolves.toEqual({ recipient: 'Bob', status: 'held' })
     await left.send(alice.peer.id, bobId, 'two')
     expect(bob.messages).toEqual([])
     await right.send(bob.peer.id, local.peer.id, 'local bypasses hold')
@@ -291,7 +340,7 @@ describe('CrossSessionMessaging', () => {
     const router = await CrossSessionMessaging.start({ messaging: new AgentMessaging(), directory: explicit })
     routers.push(router)
     expect((await readdir(explicit)).some((name) => name.endsWith('.json'))).toBe(true)
-    if (process.platform !== 'win32') expect((await lstat(explicit)).mode & 0o077).toBe(0)
+    expect((await lstat(explicit)).mode & 0o077).toBe(0)
     await router.close()
     expect(await readdir(explicit)).toEqual([])
   })
@@ -311,7 +360,7 @@ describe('CrossSessionMessaging', () => {
     await expect(right.setInbound('accept')).rejects.toThrow('closed')
   })
 
-  it.skipIf(process.platform === 'win32')('leaves a replaced socket path untouched on close', async () => {
+  it('leaves a replaced socket path untouched on close', async () => {
     const router = await start()
     const path = (await socketPaths())[0]!
     await unlink(path)
@@ -445,52 +494,49 @@ describe('CrossSessionMessaging', () => {
     expect(socket.destroyed).toBe(true)
   })
 
-  it.skipIf(process.platform === 'win32')(
-    'requires private directory, metadata and sockets and rejects symlinks',
-    async () => {
-      const parent = directory
-      const link = `${parent}-link`
-      await symlink(parent, link)
-      try {
-        await expect(CrossSessionMessaging.start({ messaging: new AgentMessaging(), directory: link })).rejects.toThrow(
-          'Unsafe peer directory'
-        )
-      } finally {
-        await unlink(link)
-      }
-      await chmod(directory, 0o755)
-      await expect(start()).rejects.toThrow('private')
-      await chmod(directory, 0o700)
-      const messaging = new AgentMessaging()
-      endpoint(messaging, 'sender')
-      const router = await start(messaging)
-      const fake = await fakePeer((socket) =>
-        socket.end('{"version":1,"ok":true,"endpoints":[{"id":"target","name":"Target","status":"idle"}]}\n')
+  it('requires private directory, metadata and sockets and rejects symlinks', async () => {
+    const parent = directory
+    const link = `${parent}-link`
+    await symlink(parent, link)
+    try {
+      await expect(CrossSessionMessaging.start({ messaging: new AgentMessaging(), directory: link })).rejects.toThrow(
+        'Unsafe peer directory'
       )
-      await chmod(fake.registry, 0o644)
-      expect(await router.list('sender')).toEqual([])
-      await chmod(fake.registry, 0o600)
-      await chmod(fake.path, 0o666)
-      expect(await router.list('sender')).toEqual([])
-      await chmod(fake.path, 0o600)
-      const saved = await readFile(fake.registry)
-      await unlink(fake.registry)
-      const target = join(directory, 'kept')
-      await writeFile(target, saved, { mode: 0o600 })
-      await symlink(target, fake.registry)
-      expect(await router.list('sender')).toEqual([])
-      expect(await readFile(target)).toEqual(saved)
-      expect((await lstat(fake.registry)).isSymbolicLink()).toBe(true)
-      await unlink(fake.registry)
-      await writeFile(fake.registry, saved, { mode: 0o600 })
-      const realSocket = `${fake.path}.actual`
-      await rename(fake.path, realSocket)
-      await symlink(realSocket, fake.path)
-      expect(await router.list('sender')).toEqual([])
-      expect((await lstat(fake.path)).isSymbolicLink()).toBe(true)
-      await chmod(directory, 0o755)
-      await expect(router.list('sender')).rejects.toThrow('private')
-      await chmod(directory, 0o700)
+    } finally {
+      await unlink(link)
     }
-  )
+    await chmod(directory, 0o755)
+    await expect(start()).rejects.toThrow('private')
+    await chmod(directory, 0o700)
+    const messaging = new AgentMessaging()
+    endpoint(messaging, 'sender')
+    const router = await start(messaging)
+    const fake = await fakePeer((socket) =>
+      socket.end('{"version":1,"ok":true,"endpoints":[{"id":"target","name":"Target","status":"idle"}]}\n')
+    )
+    await chmod(fake.registry, 0o644)
+    expect(await router.list('sender')).toEqual([])
+    await chmod(fake.registry, 0o600)
+    await chmod(fake.path, 0o666)
+    expect(await router.list('sender')).toEqual([])
+    await chmod(fake.path, 0o600)
+    const saved = await readFile(fake.registry)
+    await unlink(fake.registry)
+    const target = join(directory, 'kept')
+    await writeFile(target, saved, { mode: 0o600 })
+    await symlink(target, fake.registry)
+    expect(await router.list('sender')).toEqual([])
+    expect(await readFile(target)).toEqual(saved)
+    expect((await lstat(fake.registry)).isSymbolicLink()).toBe(true)
+    await unlink(fake.registry)
+    await writeFile(fake.registry, saved, { mode: 0o600 })
+    const realSocket = `${fake.path}.actual`
+    await rename(fake.path, realSocket)
+    await symlink(realSocket, fake.path)
+    expect(await router.list('sender')).toEqual([])
+    expect((await lstat(fake.path)).isSymbolicLink()).toBe(true)
+    await chmod(directory, 0o755)
+    await expect(router.list('sender')).rejects.toThrow('private')
+    await chmod(directory, 0o700)
+  })
 })

@@ -1,4 +1,4 @@
-import { randomUUID, createHash } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { constants, type Stats } from 'node:fs'
 import {
   chmod,
@@ -18,16 +18,23 @@ import { join, resolve } from 'node:path'
 import { TextDecoder } from 'node:util'
 import { strandsUserPath } from '../paths.js'
 import { isRecord } from '../values.js'
-import { AgentMessaging, type PeerEndpointInfo, type PeerMessage, type PeerMessageRouter } from './messaging.js'
+import {
+  AgentMessaging,
+  type PeerDelivery,
+  type PeerEndpointInfo,
+  type PeerMessage,
+  type PeerMessageRouter,
+} from './messaging.js'
 
 type InboundMode = 'accept' | 'hold' | 'refuse'
 type HeldMessage = { to: string; message: PeerMessage }
-type Registry = { id: string; path: string }
+type Registry = { id: string; path: string; metadata: Stats }
 
 const PROCESS_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const MAX_FRAME_BYTES = 128 * 1024
 const MAX_HELD_MESSAGES = 100
 const REQUEST_TIMEOUT_MS = 2000
+const ORPHAN_BIND_DIRECTORY_MS = 60_000
 
 function text(value: unknown, label: string, max = 1024): string {
   if (
@@ -69,10 +76,14 @@ function parseQualifiedId(value: string): { processId: string; endpointId: strin
   return undefined
 }
 
+export function isCrossSessionId(value: string): boolean {
+  return parseQualifiedId(value) !== undefined
+}
+
 function checkPrivate(stats: Stats, kind: 'directory' | 'file' | 'socket'): void {
   const validType = kind === 'directory' ? stats.isDirectory() : kind === 'socket' ? stats.isSocket() : stats.isFile()
   if (!validType || stats.isSymbolicLink()) throw new Error(`Unsafe peer ${kind}.`)
-  if (process.platform !== 'win32' && (stats.uid !== process.getuid!() || (stats.mode & 0o077) !== 0)) {
+  if (stats.uid !== process.getuid!() || (stats.mode & 0o077) !== 0) {
     throw new Error(`Peer ${kind} must be owned by the current user and private.`)
   }
   if (kind === 'file' && stats.nlink !== 1) throw new Error('Unsafe peer metadata link count.')
@@ -83,9 +94,12 @@ function sameFile(left: Stats, right: Stats): boolean {
 }
 
 function socketPath(directory: string, id: string): string {
-  return process.platform === 'win32'
-    ? `\\\\.\\pipe\\strands-peers-${createHash('sha256').update(directory).digest('hex').slice(0, 16)}-${id}`
-    : join(directory, `${id}.sock`)
+  return join(directory, `${id}.sock`)
+}
+
+function isDeadPeerError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code === 'ENOENT' || code === 'ECONNREFUSED'
 }
 
 function frame(value: unknown): string {
@@ -176,6 +190,8 @@ export class CrossSessionMessaging implements PeerMessageRouter {
     onHeld?: (to: string, message: PeerMessage) => void
   }): Promise<CrossSessionMessaging> {
     if (!options || !(options.messaging instanceof AgentMessaging)) throw new Error('Invalid agent messaging registry.')
+    // Named-pipe access control is unverified, so Windows stays off until it is.
+    if (process.platform === 'win32') throw new Error('Cross-session messaging is not available on Windows yet.')
     const mode = inboundMode(options.inbound ?? 'accept')
     const directory = resolve(text(options.directory ?? strandsUserPath('peers'), 'peer directory', 4096))
     await mkdir(directory, { recursive: true, mode: 0o700 })
@@ -199,7 +215,7 @@ export class CrossSessionMessaging implements PeerMessageRouter {
     return [...local, ...remote].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
   }
 
-  async send(senderId: string, to: string, body: string): Promise<string> {
+  async send(senderId: string, to: string, body: string): Promise<string | PeerDelivery> {
     this._requireOpen()
     text(senderId, 'sender ID')
     text(to, 'target ID', 16_384)
@@ -232,7 +248,7 @@ export class CrossSessionMessaging implements PeerMessageRouter {
     senderId: string,
     senderName: string,
     body: string
-  ): Promise<string> {
+  ): Promise<string | PeerDelivery> {
     try {
       const reply = await this._request(await this._registry(remote.processId), {
         version: 1,
@@ -240,7 +256,8 @@ export class CrossSessionMessaging implements PeerMessageRouter {
         to: remote.endpointId,
         message: { from: { id: qualifiedId(this._id, senderId), name: senderName }, body },
       })
-      return text(reply.recipient, 'recipient name')
+      const recipient = text(reply.recipient, 'recipient name')
+      return reply.held === true ? { recipient, status: 'held' } : recipient
     } catch (error) {
       throw new Error(
         `Could not send to peer ${JSON.stringify(qualifiedId(remote.processId, remote.endpointId))}: ${error instanceof Error ? error.message : String(error)}`,
@@ -283,13 +300,11 @@ export class CrossSessionMessaging implements PeerMessageRouter {
 
   private async _listen(): Promise<void> {
     const path = socketPath(this._directory, this._id)
-    if (process.platform !== 'win32' && Buffer.byteLength(path) > 103) throw new Error('Peer socket path is too long.')
+    if (Buffer.byteLength(path) > 103) throw new Error('Peer socket path is too long.')
     await this._checkDirectory()
-    if (process.platform !== 'win32') {
-      this._bindDirectory = await mkdtemp(join(this._directory, '.b-'))
-      this._bindDirectoryStats = await lstat(this._bindDirectory)
-    }
-    const bindPath = this._bindDirectory ? join(this._bindDirectory, 's') : path
+    this._bindDirectory = await mkdtemp(join(this._directory, '.b-'))
+    this._bindDirectoryStats = await lstat(this._bindDirectory)
+    const bindPath = join(this._bindDirectory, 's')
     await new Promise<void>((resolveListening, reject) => {
       this._server.once('error', reject)
       this._server.listen(bindPath, () => {
@@ -299,11 +314,10 @@ export class CrossSessionMessaging implements PeerMessageRouter {
     })
     this._server.on('error', () => undefined)
     this._server.unref()
-    if (process.platform !== 'win32') {
-      await chmod(bindPath, 0o600)
-      await rename(bindPath, path)
-      this._owned.set(path, await lstat(path))
-    }
+    await chmod(bindPath, 0o600)
+    await rename(bindPath, path)
+    this._owned.set(path, await lstat(path))
+    await this._removeBindDirectory()
     const registryPath = join(this._directory, `${this._id}.json`)
     this._registryHandle = await open(registryPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
     this._owned.set(registryPath, await this._registryHandle.stat())
@@ -329,14 +343,14 @@ export class CrossSessionMessaging implements PeerMessageRouter {
     } finally {
       await handle.close()
     }
-    const endpointPath = socketPath(this._directory, id)
-    if (process.platform !== 'win32') checkPrivate(await lstat(endpointPath), 'socket')
-    return { id, path: endpointPath }
+    return { id, path: socketPath(this._directory, id), metadata: before }
   }
 
   private async _remoteEndpoints(): Promise<PeerEndpointInfo[]> {
     await this._checkDirectory()
-    const ids = (await readdir(this._directory))
+    const names = await readdir(this._directory)
+    await this._pruneBindDirectories(names)
+    const ids = names
       .filter((name) => name.endsWith('.json') && PROCESS_ID.test(name.slice(0, -5)))
       .map((name) => name.slice(0, -5))
       .filter((id) => id !== this._id)
@@ -388,7 +402,11 @@ export class CrossSessionMessaging implements PeerMessageRouter {
     this._requireOpen()
     const encoded = frame(request)
     await this._checkDirectory()
-    if (process.platform !== 'win32') checkPrivate(await lstat(registry.path), 'socket')
+    const socketStats = await lstat(registry.path).catch(async (error: unknown) => {
+      if (isDeadPeerError(error)) await this._prune(registry)
+      throw error
+    })
+    checkPrivate(socketStats, 'socket')
     this._requireOpen()
     const socket = createConnection(registry.path)
     this._track(socket)
@@ -403,6 +421,9 @@ export class CrossSessionMessaging implements PeerMessageRouter {
         throw new Error('Invalid peer response.')
       if (!reply.ok) throw new Error(text(reply.error, 'peer error', 4096))
       return reply
+    } catch (error) {
+      if (isDeadPeerError(error)) await this._prune(registry, socketStats)
+      throw error
     } finally {
       clearTimeout(timer)
       socket.destroy()
@@ -421,8 +442,8 @@ export class CrossSessionMessaging implements PeerMessageRouter {
       if (request.op === 'list') {
         socket.end(frame({ version: 1, ok: true, endpoints: this._messaging.list() }))
       } else if (request.op === 'send') {
-        const recipient = await this._receive(request)
-        socket.end(frame({ version: 1, ok: true, recipient }))
+        const { recipient, held } = await this._receive(request)
+        socket.end(frame({ version: 1, ok: true, recipient, ...(held ? { held } : {}) }))
       } else {
         throw new Error('Invalid peer operation.')
       }
@@ -442,12 +463,17 @@ export class CrossSessionMessaging implements PeerMessageRouter {
     }
   }
 
-  private async _receive(request: Record<string, unknown>): Promise<string> {
+  private async _receive(request: Record<string, unknown>): Promise<{ recipient: string; held: boolean }> {
     const to = text(request.to, 'target ID')
     const value = request.message
     if (!isRecord(value) || !isRecord(value.from)) throw new Error('Invalid peer message.')
     const fromId = text(value.from.id, 'sender ID', 16_384)
-    if (!parseQualifiedId(fromId)) throw new Error('Invalid qualified sender ID.')
+    const sender = parseQualifiedId(fromId)
+    if (!sender) throw new Error('Invalid qualified sender ID.')
+    // Same-user code can still forge a registered session; this only rejects unknown ones.
+    await this._registry(sender.processId).catch(() => {
+      throw new Error('Unknown peer sender session.')
+    })
     const pending = {
       to,
       message: { from: { id: fromId, name: text(value.from.name, 'sender name') }, body: bodyText(value.body) },
@@ -460,10 +486,10 @@ export class CrossSessionMessaging implements PeerMessageRouter {
       if (this._held.length >= MAX_HELD_MESSAGES) throw new Error('Peer held message queue is full.')
       this._held.push(pending)
       this._onHeld?.(to, pending.message)
-    } else if (!(await this._enqueue(pending))) {
-      throw new Error('Peer recipient could not accept the message.')
+      return { recipient: recipientName, held: true }
     }
-    return recipientName
+    if (!(await this._enqueue(pending))) throw new Error('Peer recipient could not accept the message.')
+    return { recipient: recipientName, held: false }
   }
 
   private _enqueue(pending: HeldMessage): Promise<boolean> {
@@ -481,6 +507,45 @@ export class CrossSessionMessaging implements PeerMessageRouter {
     return delivery
   }
 
+  private async _prune(registry: Registry, socket?: Stats): Promise<void> {
+    try {
+      await this._checkDirectory()
+      const metadataPath = join(this._directory, `${registry.id}.json`)
+      if (sameFile(await lstat(metadataPath), registry.metadata)) await unlink(metadataPath)
+      if (socket && sameFile(await lstat(registry.path), socket)) await unlink(registry.path)
+    } catch {
+      return
+    }
+  }
+
+  private async _pruneBindDirectories(names: readonly string[]): Promise<void> {
+    for (const name of names.filter((entry) => entry.startsWith('.b-'))) {
+      const path = join(this._directory, name)
+      try {
+        const stats = await lstat(path)
+        checkPrivate(stats, 'directory')
+        if (Date.now() - stats.mtimeMs < ORPHAN_BIND_DIRECTORY_MS) continue
+        await unlink(join(path, 's')).catch(() => undefined)
+        await rmdir(path)
+      } catch {
+        continue
+      }
+    }
+  }
+
+  private async _removeBindDirectory(): Promise<void> {
+    const [path, owned] = [this._bindDirectory, this._bindDirectoryStats]
+    this._bindDirectory = undefined
+    this._bindDirectoryStats = undefined
+    if (!path || !owned) return
+    try {
+      const current = await lstat(path)
+      if (sameFile(current, owned) && current.isDirectory()) await rmdir(path)
+    } catch {
+      return
+    }
+  }
+
   private async _close(): Promise<void> {
     this._closed = true
     this._held.length = 0
@@ -496,10 +561,7 @@ export class CrossSessionMessaging implements PeerMessageRouter {
           continue
         }
       }
-      if (this._bindDirectory && this._bindDirectoryStats) {
-        const current = await lstat(this._bindDirectory)
-        if (sameFile(current, this._bindDirectoryStats) && current.isDirectory()) await rmdir(this._bindDirectory)
-      }
+      await this._removeBindDirectory()
     } catch {
       return
     } finally {

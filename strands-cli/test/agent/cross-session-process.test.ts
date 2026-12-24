@@ -62,30 +62,34 @@ const stopPeer = async (child: ChildProcess): Promise<void> => {
   await exited
 }
 
-it('shouldDiscoverDeliverAndReplyWhenSessionsRunInIndependentProcesses', async () => {
-  const directory = await temporaryDirectory('strands-peer-process-')
-  const sender = await startPeer(directory, 'Sender')
-  let receiver: ChildProcess | undefined
-  try {
-    receiver = await startPeer(directory, 'Receiver')
-    const peers = (await request(sender, { action: 'list' })) as PeerEndpointInfo[]
-    const target = peers.find(({ name }) => name === 'Receiver')
-    expect(target?.id).toMatch(/^peer:/)
-    const delivered = waitForMessage(receiver, isEvent('message'))
+it.skipIf(process.platform === 'win32')(
+  'shouldDiscoverDeliverAndReplyWhenSessionsRunInIndependentProcesses',
+  async () => {
+    const directory = await temporaryDirectory('strands-peer-process-')
+    const sender = await startPeer(directory, 'Sender')
+    let receiver: ChildProcess | undefined
+    try {
+      receiver = await startPeer(directory, 'Receiver')
+      const peers = (await request(sender, { action: 'list' })) as PeerEndpointInfo[]
+      const target = peers.find(({ name }) => name === 'Receiver')
+      expect(target?.id).toMatch(/^peer:/)
+      const delivered = waitForMessage(receiver, isEvent('message'))
 
-    await expect(request(sender, { action: 'send', to: target!.id, body: 'Review the migration.' })).resolves.toBe(
-      'Receiver'
-    )
-    const incoming = (await delivered) as { message: PeerMessage }
-    expect(incoming.message.body).toBe('Review the migration.')
-    expect(incoming.message.from.name).toBe('Sender')
-    const replied = waitForMessage(sender, isEvent('message'))
-    await request(receiver, { action: 'send', to: incoming.message.from.id, body: 'Done.' })
-    expect(((await replied) as { message: PeerMessage }).message.body).toBe('Done.')
+      await expect(request(sender, { action: 'send', to: target!.id, body: 'Review the migration.' })).resolves.toBe(
+        'Receiver'
+      )
+      const incoming = (await delivered) as { message: PeerMessage }
+      expect(incoming.message.body).toBe('Review the migration.')
+      expect(incoming.message.from.name).toBe('Sender')
+      const replied = waitForMessage(sender, isEvent('message'))
+      await request(receiver, { action: 'send', to: incoming.message.from.id, body: 'Done.' })
+      expect(((await replied) as { message: PeerMessage }).message.body).toBe('Done.')
 
-    await stopPeer(receiver)
-    await expect(request(sender, { action: 'list' })).resolves.toEqual([])
-  } finally {
-    await Promise.all([stopPeer(sender), ...(receiver ? [stopPeer(receiver)] : [])])
-  }
-}, 30_000)
+      await stopPeer(receiver)
+      await expect(request(sender, { action: 'list' })).resolves.toEqual([])
+    } finally {
+      await Promise.all([stopPeer(sender), ...(receiver ? [stopPeer(receiver)] : [])])
+    }
+  },
+  30_000
+)

@@ -1028,10 +1028,12 @@ The transcript identifies its sender and includes a reply address. Messages are 
 slash commands in a message do not attach files or execute commands. Replies use the same `message_agent` tool. When
 names collide, the agent uses the exact ID returned by discovery.
 
-Discovery uses a private directory under `~/.strands/peers` and per-process Unix sockets on Linux/macOS or named pipes
-on Windows. Messages are limited to 20,000 characters; each process can hold up to 100 messages. Exiting removes that
-process's registration. Unreachable registrations left after a crash are ignored. Treat peers as other processes
-running as your user, not as a security boundary against code already running under your account.
+Discovery uses a private directory under `~/.strands/peers` and per-process Unix sockets. It is available on Linux and
+macOS; Windows is not supported yet. Messages are limited to 20,000 characters; each process can hold up to 100
+messages. Exiting removes that process's registration, and discovery removes registrations left by sessions that
+crashed. While held, the sender's agent sees the message as `held` rather than `queued`. Sender names and reply
+addresses are not authenticated: treat peers as other processes running as your user, not as a security boundary
+against code already running under your account.
 
 This does not connect machines, publish a network listener, or resume offline sessions. Print, plain, ACP, and
 Python-authored sessions do not register cross-session inboxes. Idle-watch notifications and session-name `@`

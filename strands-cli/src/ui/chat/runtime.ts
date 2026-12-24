@@ -15,6 +15,7 @@ import type { ConversationManagerOptions } from './conversations.js'
 import { CliConfigStore } from '../../config/store.js'
 import { AgentMessaging } from '../../agent/messaging.js'
 import { CrossSessionRouter } from '../../agent/cross-session-router.js'
+import { isCrossSessionId } from '../../agent/cross-session-messaging.js'
 import { AgentModelRuntime } from '../../model/runtime.js'
 import { discoverAwsConfiguration } from '../../model/aws-config.js'
 import {
@@ -181,7 +182,8 @@ export async function createTypescriptChat(
   const baseCli = dev?.baseCli
   const extension = dev?.extension
   const messaging = new AgentMessaging()
-  const crossSession = await startCrossSessionMessaging(config, messaging)
+  const crossSessionStartup = await startCrossSessionMessaging(config, messaging)
+  const crossSession = crossSessionStartup.router
   const catalog = await SessionRootCatalog.load(
     options.args.dev?.workspace ? resolve(options.args.dev.workspace, '.strands/state/catalog') : undefined
   ).catch(() => undefined)
@@ -264,7 +266,7 @@ export async function createTypescriptChat(
         useExportedProject: (agentProject): void => requestSetup({ agentProject, conversationId: peerEndpointId }),
         peerEndpointId,
       })
-      const stopMessages = watchCrossSessionMessaging(controller, config, crossSession)
+      const stopMessages = watchCrossSessionMessaging(controller, config, crossSessionStartup)
       const stopController = controller.subscribe(() => {
         if (controller.busy) return
         const snapshot = controller.getSnapshot()
@@ -295,7 +297,7 @@ export async function createTypescriptChat(
         id: peerEndpointId,
         name: peerEndpointId,
         status: () => (controller.busy ? 'working' : 'idle'),
-        enqueue: (message) => controller.enqueuePeerMessage(message, true),
+        enqueue: (message) => controller.enqueuePeerMessage(message, isCrossSessionId(message.from.id)),
         notify: (text): void => controller.notify('delivered', text),
       })
       return controller
@@ -575,7 +577,8 @@ export async function createInteractiveChat(
   const configuredSessionManager = options.agentOptions?.sessionManager ?? configuredSessionSettings.manager
   const config = options.config ?? (await CliConfigStore.load(options.configPath))
   const agentMessaging = new AgentMessaging()
-  const crossSession = await startCrossSessionMessaging(config, agentMessaging)
+  const crossSessionStartup = await startCrossSessionMessaging(config, agentMessaging)
+  const crossSession = crossSessionStartup.router
   const owner = await createInteractiveRuntime({
     ...options,
     config,
@@ -738,10 +741,10 @@ export async function createInteractiveChat(
         id: peerEndpointId,
         name: peerEndpointId,
         status: () => (controller.backend.streamPeer === undefined ? undefined : controller.busy ? 'working' : 'idle'),
-        enqueue: (message): boolean => controller.enqueuePeerMessage(message, true),
+        enqueue: (message): boolean => controller.enqueuePeerMessage(message, isCrossSessionId(message.from.id)),
         notify: (text): void => controller.notify('delivered', text),
       })
-      stopMessages = watchCrossSessionMessaging(controller, config, crossSession)
+      stopMessages = watchCrossSessionMessaging(controller, config, crossSessionStartup)
       controllerContexts.set(controller, { workspace, sessionDirectory })
       runtimes.add(runtime)
       return controller
@@ -864,11 +867,18 @@ export async function createInteractiveChat(
   }
 }
 
+type CrossSessionStartup = { router: CrossSessionRouter; error?: string }
+
 const watchCrossSessionMessaging = (
   controller: ChatController,
   config: CliConfigStore,
-  messaging: CrossSessionRouter
+  startup: CrossSessionStartup
 ): (() => void) => {
+  const messaging = startup.router
+  if (startup.error) {
+    controller.showError('Cross-session messaging', startup.error)
+    delete startup.error
+  }
   const policy = (): { enabled: boolean; inbound: ChatSettings['crossSessionInbound'] } => {
     const { settings } = config.snapshot()
     return { enabled: settings.agentMessaging && settings.crossSessionMessaging, inbound: settings.crossSessionInbound }
@@ -887,21 +897,28 @@ const watchCrossSessionMessaging = (
 const startCrossSessionMessaging = async (
   config: CliConfigStore,
   messaging: AgentMessaging
-): Promise<CrossSessionRouter> => {
+): Promise<CrossSessionStartup> => {
   const { settings } = config.snapshot()
   const crossSession = new CrossSessionRouter(messaging, {
     onHeld: (to, message): void => {
-      const preview = message.body.split('\n')[0]!.slice(0, 160)
+      const printable = (value: string): string => value.replace(/\p{Cc}/gu, ' ')
+      const preview = printable(message.body.split('\n')[0]!.slice(0, 160))
       messaging
         .getEndpoint(to)
         ?.notify?.(
-          `Held message from ${message.from.name}: ${preview}. Set Messages from other sessions to Accept in /settings.`
+          `Held message from ${printable(message.from.name)}: ${preview}. Set Messages from other sessions to Accept in /settings.`
         )
     },
   })
-  await crossSession.configure(settings.agentMessaging && settings.crossSessionMessaging, settings.crossSessionInbound)
+  // An inbox that cannot open falls back to local-only routing instead of blocking startup.
+  const error = await crossSession
+    .configure(settings.agentMessaging && settings.crossSessionMessaging, settings.crossSessionInbound)
+    .then(
+      () => undefined,
+      (cause: unknown) => errorMessage(cause)
+    )
   messaging.connect(crossSession)
-  return crossSession
+  return { router: crossSession, ...(error ? { error } : {}) }
 }
 
 function awsProfileSelection(

@@ -2,7 +2,7 @@ import { Message } from '@strands-agents/sdk'
 import { resolve } from 'node:path'
 
 import type { SetupChange } from '../agent/configuration.js'
-import { AgentMessaging, type PeerEndpointInfo } from '../agent/messaging.js'
+import { AgentMessaging, type PeerDelivery, type PeerEndpointInfo } from '../agent/messaging.js'
 import {
   cloneConversation,
   createInteractiveRuntime,
@@ -214,7 +214,7 @@ async function initialize(
       agentMessaging: messaging,
       peerMessageRouter: {
         list: (senderId) => hostCall<readonly PeerEndpointInfo[]>({ operation: 'listPeers', senderId }),
-        send: (senderId, to, body) => hostCall<string>({ operation: 'sendPeer', senderId, to, body }),
+        send: (senderId, to, body) => hostCall<string | PeerDelivery>({ operation: 'sendPeer', senderId, to, body }),
       },
       configurationEnabled: true,
       ...(input.extension

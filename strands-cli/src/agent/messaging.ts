@@ -205,10 +205,13 @@ export type PeerEndpointInfo = PeerParticipant & {
   backgroundTask?: { id: string; ownerId: string }
 }
 
+/** `held` means the recipient session must accept cross-session messages before the agent sees it. */
+export type PeerDelivery = { recipient: string; status: 'queued' | 'held' }
+
 /** @internal */
 export interface PeerMessageRouter {
   list(senderId: string): readonly PeerEndpointInfo[] | Promise<readonly PeerEndpointInfo[]>
-  send(senderId: string, to: string, body: string): string | Promise<string>
+  send(senderId: string, to: string, body: string): string | PeerDelivery | Promise<string | PeerDelivery>
 }
 
 export class AgentMessaging {
@@ -291,7 +294,9 @@ export class AgentMessaging {
   ): Required<Pick<Plugin, 'name' | 'initAgent' | 'getTools'>> {
     const messageAgent = tool({
       name: 'message_agent',
-      description: 'Discover live agents in this and other local CLI sessions, or send one an asynchronous message.',
+      description:
+        'Discover live agents in this and other local CLI sessions, or send one an asynchronous message. ' +
+        'A held message waits until the recipient session accepts it.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -325,10 +330,10 @@ export class AgentMessaging {
           })
           return peers instanceof Promise ? peers.then(listResult) : listResult(peers)
         }
-        const recipient = router.send(senderId, parsed.to, parsed.message)
-        return recipient instanceof Promise
-          ? recipient.then((name) => ({ status: 'queued', recipient: name }))
-          : { status: 'queued', recipient }
+        const delivery = (sent: string | PeerDelivery): PeerDelivery =>
+          typeof sent === 'string' ? { status: 'queued', recipient: sent } : sent
+        const sent = router.send(senderId, parsed.to, parsed.message)
+        return sent instanceof Promise ? sent.then(delivery) : delivery(sent)
       },
     })
     return {
