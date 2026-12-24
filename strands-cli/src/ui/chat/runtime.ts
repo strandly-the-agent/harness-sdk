@@ -28,7 +28,7 @@ import {
 import { HARNESS_VERSION } from '../../package-version.js'
 import { resolveSkillPaths } from '../../agent/skills.js'
 import { DEFAULT_STREAM_PRESENTATION } from './stream-presentation.js'
-import { errorMessage } from '../../terminal/text.js'
+import { errorMessage, sanitizeTerminalText } from '../../terminal/text.js'
 import { PythonVoiceSession } from '../../agent/voice.js'
 import { importAgentProject, type ImportedAgentProject } from '../../project/import.js'
 import { PythonBackend, type PythonOptions } from '../../project/python.js'
@@ -901,12 +901,11 @@ const startCrossSessionMessaging = async (
   const { settings } = config.snapshot()
   const crossSession = new CrossSessionRouter(messaging, {
     onHeld: (to, message): void => {
-      const printable = (value: string): string => value.replace(/\p{Cc}/gu, ' ')
-      const preview = printable(message.body.split('\n')[0]!.slice(0, 160))
+      const preview = sanitizeTerminalText(message.body.split('\n')[0]!.slice(0, 160))
       messaging
         .getEndpoint(to)
         ?.notify?.(
-          `Held message from ${printable(message.from.name)}: ${preview}. Set Messages from other sessions to Accept in /settings.`
+          `Held message from ${sanitizeTerminalText(message.from.name)}: ${preview}. Set Messages from other sessions to Accept in /settings.`
         )
     },
   })

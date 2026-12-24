@@ -54,7 +54,8 @@ import { interactiveBackgroundTasks } from '../../src/agent/background.js'
 import { CliConfigStore } from '../../src/config/store.js'
 import { sessionId, SessionRootCatalog } from '../../src/session/sessions.js'
 import { StrandsChatBackend } from '../../src/agent/backend.js'
-import { LiveSteering } from '../../src/agent/messaging.js'
+import { AgentMessaging, LiveSteering } from '../../src/agent/messaging.js'
+import { ChatController } from '../../src/ui/chat/controller.js'
 import { CrossSessionMessaging } from '../../src/agent/cross-session-messaging.js'
 import { defineHarnessAgentConfig } from '@strands-agents/harness'
 import * as providerDiscovery from '../../src/model/discovery.js'
@@ -1068,6 +1069,14 @@ describe('interactive runtime lifecycle', () => {
       })
 
       expect(start).toHaveBeenCalledOnce()
+      const plugin = mocks.createHarness.mock.calls[0]?.[0].plugins?.find(
+        (candidate: { name?: string }) => candidate.name === 'strands:agent-messaging'
+      )
+      const agent = fakeAgent('old', 'default-session')
+      await plugin.initAgent(agent)
+      await expect(
+        (plugin.getTools()[0] as FunctionTool).invoke({ action: 'list' }, { agent } as unknown as ToolContext)
+      ).resolves.toEqual({ agents: [] })
       expect(chat.getSnapshot().panel).toEqual(
         expect.objectContaining({
           kind: 'error',
@@ -1078,6 +1087,26 @@ describe('interactive runtime lifecycle', () => {
     } finally {
       await chat?.dispose()
       start.mockRestore()
+    }
+  })
+
+  it('shouldSteerOnlyCrossSessionMessagesIntoABusyRootConversation', async () => {
+    const register = vi.spyOn(AgentMessaging.prototype, 'register')
+    const enqueue = vi.spyOn(ChatController.prototype, 'enqueuePeerMessage').mockReturnValue(true)
+    mocks.createHarness.mockResolvedValue(fakeAgent('old', 'default-session'))
+    let chat: Awaited<ReturnType<typeof createInteractiveChat>> | undefined
+    try {
+      chat = await createInteractiveChat({ agentOptions: { skills: false } })
+      const root = register.mock.calls[0]![0]
+
+      await root.enqueue({ from: { id: 'fork', name: 'Fork' }, body: 'local' })
+      await root.enqueue({ from: { id: `peer:${randomUUID()}:remote`, name: 'Remote' }, body: 'remote' })
+
+      expect(enqueue.mock.calls.map(([, steer]) => steer)).toEqual([false, true])
+    } finally {
+      await chat?.dispose()
+      register.mockRestore()
+      enqueue.mockRestore()
     }
   })
 
@@ -1122,10 +1151,12 @@ describe('interactive runtime lifecycle', () => {
         expect(received).not.toHaveBeenCalled()
         expect(second.getSnapshot().notices).toContainEqual(
           expect.objectContaining({
-            text: expect.stringContaining('Held message from Sender: /exit stays literal  [2J'),
+            text: expect.stringContaining('Held message from Sender: /exit stays literal'),
           })
         )
-        expect(second.getSnapshot().notices.some(({ text }) => text.includes('\x1b'))).toBe(false)
+        expect(second.getSnapshot().notices.some(({ text }) => text.includes('\x1b') || text.includes('[2J'))).toBe(
+          false
+        )
         await second.setSettings({ crossSessionInbound: 'accept' })
         await vi.waitFor(() => expect(received).toHaveBeenCalledOnce())
         const input = received.mock.calls[0]?.[0] as Message[]

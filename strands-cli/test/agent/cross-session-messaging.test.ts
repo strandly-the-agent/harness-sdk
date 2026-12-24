@@ -204,6 +204,16 @@ describe.skipIf(process.platform === 'win32')('CrossSessionMessaging', () => {
     await expect(router.send('parent', remote.id, 'gone')).rejects.toThrow('Could not send')
   })
 
+  it('removes a registration whose socket is gone', async () => {
+    const messaging = new AgentMessaging()
+    endpoint(messaging, 'sender')
+    const router = await start(messaging)
+    const id = randomUUID()
+    await writeFile(join(directory, `${id}.json`), JSON.stringify({ version: 1, id }), { mode: 0o600 })
+    expect(await router.list('sender')).toEqual([])
+    expect((await readdir(directory)).filter((name) => name.startsWith(id))).toEqual([])
+  })
+
   it('removes orphaned bind directories once they are old enough', async () => {
     const messaging = new AgentMessaging()
     endpoint(messaging, 'sender')
